@@ -1,0 +1,403 @@
+#include "network.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_check.h"
+#include "esp_event.h"
+#include "esp_http_server.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_random.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "lwip/sockets.h"
+#include "nvs.h"
+#include "vendor/qrcodegen.h"
+
+enum { WEB_PORT = 8080, MAX_QR_VERSION = 3, MAX_QR_SIZE = 29 };
+typedef struct { char ssid[33], password[65]; } NetworkCredentials;
+
+static const char *const TAG = "jc02-network";
+static QueueHandle_t submissions;
+static esp_netif_t *station;
+static esp_netif_t *access_point;
+static httpd_handle_t server;
+static UiScreen service;
+static bool configured, ap_on, trying, sntp_started;
+static uint64_t station_retry_at, service_retry_at;
+static NetworkCredentials saved, pending;
+static char hotspot[24], hotspot_password[13], web_url[40];
+static uint8_t qr_modules[MAX_QR_SIZE * MAX_QR_SIZE];
+static int qr_size;
+static atomic_uint_least32_t pin;
+static atomic_uint_least32_t local_address;
+static atomic_uint_least32_t station_leases;
+static atomic_bool station_has_lease;
+static uint32_t trial_lease;
+static unsigned attempts, last_pin;
+
+static void connect_station(const NetworkCredentials *credentials)
+{
+    atomic_store(&station_has_lease, false);
+    esp_wifi_disconnect();
+    wifi_config_t config = {0};
+    memcpy(config.sta.ssid, credentials->ssid, strlen(credentials->ssid));
+    memcpy(config.sta.password, credentials->password, strlen(credentials->password));
+    if (esp_wifi_set_config(WIFI_IF_STA, &config) == ESP_OK && *credentials->ssid) {
+        esp_wifi_connect();
+    }
+}
+
+static void save_network(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("jc02_wifi", NVS_READWRITE, &nvs) != ESP_OK) return;
+    if (nvs_set_blob(nvs, "station", &saved, sizeof(saved)) == ESP_OK) nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void load_network(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("jc02_wifi", NVS_READONLY, &nvs) != ESP_OK) return;
+    size_t size = sizeof(saved);
+    if (nvs_get_blob(nvs, "station", &saved, &size) != ESP_OK || size != sizeof(saved)) saved = (NetworkCredentials){0};
+    saved.ssid[sizeof(saved.ssid) - 1] = 0;
+    saved.password[sizeof(saved.password) - 1] = 0;
+    nvs_close(nvs);
+}
+
+static void got_station_lease(void *context, esp_event_base_t base, int32_t id, void *data)
+{
+    atomic_fetch_add(&station_leases, 1);
+    atomic_store(&station_has_lease, true);
+}
+
+static void lost_station_lease(void *context, esp_event_base_t base, int32_t id, void *data)
+{
+    atomic_store(&station_has_lease, false);
+}
+
+esp_err_t network_init(void)
+{
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "network interface");
+    ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "event loop");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, got_station_lease, NULL),
+                        TAG, "station lease handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, lost_station_lease, NULL),
+                        TAG, "station lost IP handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, lost_station_lease, NULL),
+                        TAG, "station disconnect handler");
+    station = esp_netif_create_default_wifi_sta();
+    access_point = esp_netif_create_default_wifi_ap();
+    submissions = xQueueCreate(1, sizeof(NetworkCredentials));
+    ESP_RETURN_ON_FALSE(station && access_point && submissions, ESP_ERR_NO_MEM, TAG, "network allocation");
+    wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+    config.nvs_enable = 0;
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&config), TAG, "Wi-Fi");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "Wi-Fi storage");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "station mode");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Wi-Fi start");
+    load_network();
+    uint8_t mac[6];
+    ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP), TAG, "hotspot ID");
+    snprintf(hotspot, sizeof(hotspot), "BOILON-JC02-%02X%02X", mac[4], mac[5]);
+    configured = true;
+    return ESP_OK;
+}
+
+static bool is_local_endpoint(httpd_req_t *request)
+{
+    struct sockaddr_in address;
+    socklen_t size = sizeof(address);
+    const uint32_t expected = atomic_load(&local_address);
+    if (!expected || getsockname(httpd_req_to_sockfd(request), (struct sockaddr *)&address, &size) != 0 ||
+        address.sin_family != AF_INET || address.sin_addr.s_addr != expected) return false;
+
+    char host[32], allowed[32];
+    esp_ip4_addr_t ip = {.addr = expected};
+    if (service == UI_WIFI) snprintf(allowed, sizeof(allowed), IPSTR, IP2STR(&ip));
+    else snprintf(allowed, sizeof(allowed), IPSTR ":%d", IP2STR(&ip), WEB_PORT);
+    if (httpd_req_get_hdr_value_str(request, "Host", host, sizeof(host)) != ESP_OK || strcmp(host, allowed)) return false;
+    if (request->method == HTTP_POST && httpd_req_get_hdr_value_len(request, "Origin")) {
+        char origin[40], allowed_origin[40];
+        snprintf(allowed_origin, sizeof(allowed_origin), "http://%s", allowed);
+        if (httpd_req_get_hdr_value_str(request, "Origin", origin, sizeof(origin)) != ESP_OK ||
+            strcmp(origin, allowed_origin)) return false;
+    }
+    return true;
+}
+
+static esp_err_t html(httpd_req_t *request, const char *content)
+{
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(request, "X-Frame-Options", "DENY");
+    httpd_resp_set_type(request, "text/html; charset=utf-8");
+    return httpd_resp_sendstr(request, content);
+}
+
+static const char wifi_form[] =
+    "<!doctype html><meta name=viewport content='width=device-width, initial-scale=1'>"
+    "<h1>BOILON JC-02 配网</h1><form method=post action='/'>"
+    "<p><label>Wi-Fi 名称 <input name=ssid maxlength=32 required></label>"
+    "<p><label>Wi-Fi 密码 <input type=password name=password maxlength=64></label>"
+    "<p><button>连接</button></form>";
+static const char web_form[] =
+    "<!doctype html><meta name=viewport content='width=device-width, initial-scale=1'>"
+    "<h1>BOILON JC-02 Web 配置</h1><form method=post action='/'>"
+    "<p><label>六位登录码 <input name=code inputmode=numeric pattern='[0-9]{6}' maxlength=6 required></label>"
+    "<p><button>登录</button></form>";
+
+static esp_err_t get_page(httpd_req_t *request)
+{
+    if (!is_local_endpoint(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    return html(request, service == UI_WIFI ? wifi_form : web_form);
+}
+
+static bool receive_form(httpd_req_t *request, char *body, size_t capacity)
+{
+    if (!request->content_len || request->content_len >= capacity) return false;
+    size_t total = 0;
+    while (total < request->content_len) {
+        int length = httpd_req_recv(request, body + total, request->content_len - total);
+        if (length <= 0) return false;
+        total += length;
+    }
+    body[total] = 0;
+    return true;
+}
+
+static int hex(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool decode(const char *value, char *out, size_t capacity)
+{
+    size_t size = 0;
+    while (*value) {
+        unsigned char c = *value++;
+        if (c == '+') c = ' ';
+        else if (c == '%') {
+            if (!value[0] || !value[1]) return false;
+            int upper = hex(value[0]), lower = hex(value[1]);
+            if (upper < 0 || lower < 0) return false;
+            c = (unsigned char)(upper * 16 + lower);
+            value += 2;
+        }
+        if (!c || size + 1 >= capacity) return false;
+        out[size++] = (char)c;
+    }
+    out[size] = 0;
+    return true;
+}
+
+static esp_err_t submit_wifi(httpd_req_t *request, char *body)
+{
+    NetworkCredentials credentials = {0};
+    char *password = strstr(body, "&password=");
+    if (strncmp(body, "ssid=", 5) || !password) return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, NULL);
+    *password = 0;
+    if (!decode(body + 5, credentials.ssid, sizeof(credentials.ssid)) || !*credentials.ssid ||
+        !decode(password + 10, credentials.password, sizeof(credentials.password))) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi name or password");
+    }
+    xQueueOverwrite(submissions, &credentials);
+    return html(request, "<meta charset=utf-8><p>正在尝试连接。Wi-Fi 图标亮起后，按音箱上键返回。</p>"
+                         "<a href='/'>重新输入</a>");
+}
+
+static esp_err_t submit_web(httpd_req_t *request, const char *body)
+{
+    const unsigned current = atomic_load(&pin);
+    if (current != last_pin) { last_pin = current; attempts = 0; }
+    if (!current || attempts >= 5) {
+        httpd_resp_set_status(request, "429 Too Many Requests");
+        return html(request, "<meta charset=utf-8><p>请等待屏幕上的下一组登录码。</p><a href='/'>返回</a>");
+    }
+    char expected[16];
+    snprintf(expected, sizeof(expected), "code=%06u", current);
+    if (strcmp(body, expected) || atomic_load(&pin) != current) {
+        ++attempts;
+        httpd_resp_set_status(request, "401 Unauthorized");
+        return html(request, "<meta charset=utf-8><p>登录码有误或已更新。</p><a href='/'>返回</a>");
+    }
+    return html(request, "<meta charset=utf-8><h1>BOILON JC-02 Web 配置</h1><p>登录成功。</p>"
+                         "<p>相册上传、闹钟与语音提示编辑将在后续接入。</p>");
+}
+
+static esp_err_t post_page(httpd_req_t *request)
+{
+    if (!is_local_endpoint(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    char type[40];
+    if (httpd_req_get_hdr_value_str(request, "Content-Type", type, sizeof(type)) != ESP_OK ||
+        strcmp(type, "application/x-www-form-urlencoded")) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, NULL);
+    }
+    char body[320];
+    if (!receive_form(request, body, sizeof(body))) return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, NULL);
+    return service == UI_WIFI ? submit_wifi(request, body) : submit_web(request, body);
+}
+
+static void stop_server(void)
+{
+    atomic_store(&pin, 0);
+    atomic_store(&local_address, 0);
+    if (server) {
+        httpd_stop(server);
+        server = NULL;
+    }
+    service = UI_OFF;
+    web_url[0] = 0;
+    qr_size = 0;
+}
+
+static void stop_access_point(void)
+{
+    if (!ap_on) return;
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    if (trying) {
+        trying = false;
+        connect_station(&saved);
+    }
+    pending = (NetworkCredentials){0};
+    ap_on = false;
+    xQueueReset(submissions);
+}
+
+void network_stop(void)
+{
+    stop_server();
+    stop_access_point();
+}
+
+static bool start_server(UiScreen screen, int port, uint32_t address)
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = port;
+    config.recv_wait_timeout = 2;
+    config.send_wait_timeout = 2;
+    config.max_open_sockets = 3;
+    config.lru_purge_enable = true;
+    service = screen;
+    atomic_store(&local_address, address);
+    const httpd_uri_t get = {.uri = "/", .method = HTTP_GET, .handler = get_page};
+    const httpd_uri_t post = {.uri = "/", .method = HTTP_POST, .handler = post_page};
+    if (httpd_start(&server, &config) != ESP_OK ||
+        httpd_register_uri_handler(server, &get) != ESP_OK ||
+        httpd_register_uri_handler(server, &post) != ESP_OK) {
+        stop_server();
+        return false;
+    }
+    return true;
+}
+
+static void encode_qr(const char *url)
+{
+    uint8_t work[qrcodegen_BUFFER_LEN_FOR_VERSION(MAX_QR_VERSION)];
+    uint8_t result[qrcodegen_BUFFER_LEN_FOR_VERSION(MAX_QR_VERSION)];
+    qr_size = 0;
+    if (!qrcodegen_encodeText(url, work, result, qrcodegen_Ecc_LOW, 1, MAX_QR_VERSION, qrcodegen_Mask_AUTO, true)) return;
+    qr_size = qrcodegen_getSize(result);
+    for (int y = 0; y < qr_size; ++y) {
+        for (int x = 0; x < qr_size; ++x) qr_modules[y * qr_size + x] = qrcodegen_getModule(result, x, y);
+    }
+}
+
+static void start_access_point(void)
+{
+    if (ap_on || esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) return;
+    uint8_t random[6];
+    esp_fill_random(random, sizeof(random));
+    snprintf(hotspot_password, sizeof(hotspot_password), "%02X%02X%02X%02X%02X%02X",
+             random[0], random[1], random[2], random[3], random[4], random[5]);
+    wifi_config_t config = {.ap = {.channel = 1, .authmode = WIFI_AUTH_WPA2_PSK, .max_connection = 2}};
+    memcpy(config.ap.ssid, hotspot, strlen(hotspot));
+    memcpy(config.ap.password, hotspot_password, strlen(hotspot_password));
+    esp_netif_ip_info_t info;
+    if (esp_wifi_set_config(WIFI_IF_AP, &config) != ESP_OK ||
+        esp_netif_get_ip_info(access_point, &info) != ESP_OK ||
+        !start_server(UI_WIFI, 80, info.ip.addr)) {
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        return;
+    }
+    ap_on = true;
+    encode_qr("http://192.168.4.1");
+}
+
+static void start_web(uint32_t ip)
+{
+    if (!start_server(UI_WEB, WEB_PORT, ip)) return;
+    const esp_ip4_addr_t address = {.addr = ip};
+    snprintf(web_url, sizeof(web_url), "http://" IPSTR ":%d", IP2STR(&address), WEB_PORT);
+    encode_qr(web_url);
+    last_pin = 0;
+}
+
+unsigned network_update(const Ui *ui, UiDisplayData *display)
+{
+    display->hotspot = display->hotspot_password = display->web_url = NULL;
+    display->qr_modules = NULL;
+    if (!configured) return 0;
+    if (service != UI_OFF && ui->screen != service) network_stop();
+    static UiScreen last_screen;
+    if (ui->screen != last_screen) service_retry_at = 0;
+    last_screen = ui->screen;
+    if (ui->screen == UI_WIFI && service == UI_OFF && ui->now >= service_retry_at) {
+        start_access_point();
+        service_retry_at = ui->now + 1500;
+    }
+    if (ui->screen == UI_WIFI && ap_on) {
+        display->hotspot = hotspot;
+        display->hotspot_password = hotspot_password;
+        if (xQueueReceive(submissions, &pending, 0) == pdTRUE) {
+            trying = true;
+            trial_lease = atomic_load(&station_leases);
+            connect_station(&pending);
+            station_retry_at = ui->now + 10000;
+        }
+    }
+
+    wifi_ap_record_t link;
+    esp_netif_ip_info_t info;
+    bool connected = atomic_load(&station_has_lease) &&
+                     esp_netif_get_ip_info(station, &info) == ESP_OK && info.ip.addr &&
+                     esp_wifi_sta_get_ap_info(&link) == ESP_OK;
+    if (trying && connected && atomic_load(&station_leases) != trial_lease &&
+        !strcmp((const char *)link.ssid, pending.ssid)) {
+        trying = false;
+        saved = pending;
+        pending = (NetworkCredentials){0};
+        save_network();
+    } else if (!connected && ui->now >= station_retry_at && *saved.ssid && !trying) {
+        connect_station(&saved);
+        station_retry_at = ui->now + 5000;
+    }
+    if (connected && !sntp_started) {
+        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        sntp_started = esp_netif_sntp_init(&config) == ESP_OK;
+    }
+    if (ui->screen == UI_WEB) {
+        if (service == UI_WEB && (!connected || atomic_load(&local_address) != info.ip.addr)) stop_server();
+        if (connected && service == UI_OFF && ui->now >= service_retry_at) {
+            start_web(info.ip.addr);
+            service_retry_at = ui->now + 1500;
+        }
+        if (service == UI_WEB) {
+            atomic_store(&pin, ui->web_code);
+            display->web_url = web_url;
+        }
+    }
+    if (service != UI_OFF && qr_size) {
+        display->qr_modules = qr_modules;
+        display->qr_size = qr_size;
+    }
+    return !connected ? 0 : link.rssi >= -58 ? 3 : link.rssi >= -72 ? 2 : 1;
+}

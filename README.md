@@ -2,9 +2,21 @@
 
 适用于 boilon Mini Wireless Smart AI Speaker（Model: JC-02）的开源固件项目。项目从网络收音机起步，逐步支持 microSD 本地播放和音质调校。
 
-当前阶段为硬件资料归档。已在一台 JC-02 上验证板载 Wi-Fi 直连、CNR 经济之声直播、本地 AAC 解码、实体键调音量和 LCD 百分比显示。首批公开内容为技术文档与实测证据。
+根目录是可构建的 ESP32-S3 固件工程。首版以三键操作、屏幕绘制、待机和设置保存为主，包含热点配网与局域网 Web 登录入口。电台、AI、闹钟与语音提示的页面可以走通，业务服务的接入状态见[固件交互说明](docs/firmware-ui.md)。
+
+## 构建
+
+激活 ESP-IDF 5.5.3 后，在仓库根目录执行：
+
+```sh
+idf.py build
+```
+
+工程默认目标为 ESP32-S3。构建输出为 `build/jc02.bin`。本工程使用独立的 factory 分区布局，实机验证前按[备份与恢复记录](docs/bring-up.md)保护原固件。
 
 ## 技术资料
+
+- [开发记录](docs/development-log.md) · 原型、固件与实机验证进度。
 
 - [硬件探测与引脚表](docs/hardware.md) · 主控、存储、音频、LCD、三键、电源、microSD 和 RTC。
 - [LCD 网格实拍与圆角测量](docs/display.md) · 240 × 296 画布和可视边界。

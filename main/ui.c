@@ -1,0 +1,430 @@
+#include "ui.h"
+
+#include <stdio.h>
+
+#define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+const char *const ui_stations[] = {"经济之声", "中国之声", "音乐之声"};
+const char *const ui_photos[] = {"高山湖泊", "金盏花", "轨道动图"};
+const unsigned ui_album_intervals[] = {3, 5, 8, 10, 15, 30, 60};
+static const unsigned standby_seconds[] = {15, 30, 60, 120, 300, 0};
+static const char *const layout_labels[] = {"四宫格", "九宫格", "跑马灯"};
+static const char *const chime_labels[] = {"关闭", "语音报时", "江汉关钟声"};
+static const char *const titles[UI_SCREEN_COUNT] = {
+    [UI_HOME] = "主菜单", [UI_SETTINGS] = "系统设置", [UI_RADIO] = "收音机",
+    [UI_LOCAL] = "本地音乐", [UI_AI] = "小智 AI", [UI_GALLERY] = "相册",
+    [UI_CLOCK] = "时钟", [UI_STANDBY_CLOCK] = "待机时钟", [UI_WIFI] = "配网模式",
+    [UI_WEB] = "Web 配置", [UI_BRIGHTNESS] = "屏幕亮度", [UI_VOLUME] = "音量设置",
+    [UI_STANDBY_SETTINGS] = "待机设置", [UI_CLOCK_SETTINGS] = "时钟设置",
+    [UI_ALBUM_SETTINGS] = "相册设置", [UI_ALBUM_BRIGHTNESS] = "相册亮度", [UI_CHIME] = "整点报时", [UI_ALARMS] = "闹钟",
+    [UI_PROMPTS] = "语音提示", [UI_REMINDER] = "提醒详情", [UI_LAYOUT] = "菜单布局",
+    [UI_RESTART] = "重启", [UI_SHUTDOWN] = "关机",
+};
+static const UiChoice home[] = {
+    {"收音机", NULL, ICON_RADIO, UI_RADIO}, {"本地音乐", NULL, ICON_MUSIC, UI_LOCAL},
+    {"系统设置", NULL, ICON_SETTINGS, UI_SETTINGS}, {"时钟", NULL, ICON_CLOCK, UI_CLOCK},
+    {"小智 AI", NULL, ICON_AI, UI_AI}, {"相册", NULL, ICON_PHOTO, UI_GALLERY},
+};
+static const UiChoice settings[] = {
+    {"配置网络", NULL, ICON_WIFI, UI_WIFI}, {"屏幕亮度", NULL, ICON_SUN, UI_BRIGHTNESS},
+    {"音量设置", NULL, ICON_AUDIO, UI_VOLUME}, {"待机设置", NULL, ICON_CLOCK, UI_STANDBY_SETTINGS},
+    {"时钟设置", NULL, ICON_CLOCK, UI_CLOCK_SETTINGS}, {"相册设置", NULL, ICON_PHOTO, UI_ALBUM_SETTINGS},
+    {"整点报时", NULL, ICON_BELL, UI_CHIME}, {"闹钟", NULL, ICON_CLOCK, UI_ALARMS},
+    {"语音提示", NULL, ICON_SPEECH, UI_PROMPTS}, {"Web 配置", NULL, ICON_WEB, UI_WEB},
+    {"菜单布局", NULL, ICON_GRID, UI_LAYOUT}, {"重启", NULL, ICON_RESTART, UI_RESTART},
+    {"关机", NULL, ICON_POWER, UI_SHUTDOWN}, {"返回", NULL, ICON_BACK, UI_HOME},
+};
+static const UiChoice back = {"返回", NULL, ICON_BACK, UI_SETTINGS};
+static const char *const demo_alarm = "起床闹钟";
+static const char *const demo_prompt = "喝杯水，休息一会儿。";
+
+UiPrefs ui_defaults(void)
+{
+    return (UiPrefs){.layout = UI_GRID9, .brightness = 100, .volume = 50, .standby_delay = 1,
+                     .seconds = 1, .album_rotate = 1, .album_interval = 2, .album_brightness = 50};
+}
+
+bool ui_prefs_valid(const UiPrefs *p)
+{
+    return p && p->layout < UI_LAYOUT_COUNT && p->brightness >= 10 && p->brightness <= 100 &&
+           p->volume <= 100 && p->standby_photo <= 1 && p->standby_delay < ARRAY_COUNT(standby_seconds) &&
+           p->analog <= 1 && p->hours12 <= 1 && p->seconds <= 1 && p->album_rotate <= 1 &&
+           p->album_interval < ARRAY_COUNT(ui_album_intervals) && p->album_brightness >= 10 &&
+           p->album_brightness <= 100 && p->fixed_photo < UI_PHOTO_COUNT &&
+           p->chime < ARRAY_COUNT(chime_labels) && p->alarms <= 1 && p->prompts <= 1;
+}
+
+static void show(Ui *ui, UiScreen screen, unsigned focus)
+{
+    ui->screen = screen;
+    ui->focus = focus;
+    ui->idle_since = ui->now;
+    ui->carousel_step = 0;
+    ++ui->draw_revision;
+}
+
+void ui_init(Ui *ui, const UiPrefs *prefs, uint64_t now, uint32_t seed)
+{
+    *ui = (Ui){.now = now, .random = seed ? seed : 1};
+    ui->prefs = ui_prefs_valid(prefs) ? *prefs : ui_defaults();
+    show(ui, UI_SPLASH, 0);
+    ui->deadline = now + 1000;
+}
+
+const char *ui_title(UiScreen screen)
+{
+    return screen < UI_SCREEN_COUNT && titles[screen] ? titles[screen] : "";
+}
+
+bool ui_is_menu(UiScreen screen)
+{
+    return screen == UI_HOME || screen == UI_SETTINGS || screen == UI_RADIO;
+}
+
+unsigned ui_count(const Ui *ui)
+{
+    switch (ui->screen) {
+    case UI_HOME: return ARRAY_COUNT(home);
+    case UI_SETTINGS: return ARRAY_COUNT(settings);
+    case UI_RADIO: return UI_STATION_COUNT + 1;
+    case UI_STANDBY_SETTINGS: case UI_CHIME: case UI_ALARMS: case UI_PROMPTS: return 3;
+    case UI_CLOCK_SETTINGS: case UI_ALBUM_SETTINGS: case UI_LAYOUT: return 4;
+    case UI_RESTART: case UI_SHUTDOWN: return 2;
+    default: return 1;
+    }
+}
+
+static const char *enabled(unsigned value)
+{
+    return value ? "开启" : "关闭";
+}
+
+static const char *with_unit(char *buffer, size_t capacity, unsigned value, const char *unit)
+{
+    snprintf(buffer, capacity, "%u %s", value, unit);
+    return buffer;
+}
+
+UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
+{
+    if (index >= ui_count(ui)) return (UiChoice){0};
+    const UiPrefs *p = &ui->prefs;
+    switch (ui->screen) {
+    case UI_HOME: return home[index];
+    case UI_SETTINGS: return settings[index];
+    case UI_RADIO:
+        if (index < UI_STATION_COUNT) return (UiChoice){ui_stations[index], NULL, ICON_RADIO, UI_RADIO};
+        return back;
+    case UI_STANDBY_SETTINGS:
+        if (index == 0) return (UiChoice){.label = "待机内容", .value = p->standby_photo ? "相册" : "时钟"};
+        if (index == 1) {
+            const unsigned seconds = standby_seconds[p->standby_delay];
+            return (UiChoice){.label = "等待时间", .value = seconds ? with_unit(buffer, capacity, seconds, "秒") : "关闭"};
+        }
+        break;
+    case UI_CLOCK_SETTINGS:
+        if (index == 0) return (UiChoice){.label = "表盘", .value = p->analog ? "指针钟" : "数字钟"};
+        if (index == 1) return (UiChoice){.label = "数字时制", .value = p->hours12 ? "12 小时" : "24 小时"};
+        if (index == 2) return (UiChoice){.label = "显示秒", .value = enabled(p->seconds)};
+        break;
+    case UI_ALBUM_SETTINGS:
+        if (index == 0) return (UiChoice){.label = "播放方式", .value = p->album_rotate ? "轮播" : "固定显示"};
+        if (index == 1) return p->album_rotate
+            ? (UiChoice){.label = "播放间隔", .value = with_unit(buffer, capacity, ui_album_intervals[p->album_interval], "秒")}
+            : (UiChoice){.label = "固定图片", .value = ui_photos[p->fixed_photo]};
+        if (index == 2) return (UiChoice){.label = "相册亮度", .value = with_unit(buffer, capacity, p->album_brightness, "%")};
+        break;
+    case UI_CHIME:
+        if (index == 0) return (UiChoice){.label = "报时方式", .value = chime_labels[p->chime]};
+        if (index == 1) return (UiChoice){.label = "试听报时", .value = "待接入"};
+        break;
+    case UI_ALARMS: case UI_PROMPTS:
+        if (index == 0) return (UiChoice){.label = "总开关", .value = enabled(ui->screen == UI_ALARMS ? p->alarms : p->prompts)};
+        if (index == 1) return ui->screen == UI_ALARMS
+            ? (UiChoice){.label = demo_alarm, .value = "每天 07:30"}
+            : (UiChoice){.label = "喝水提示", .value = "每天 15:00"};
+        break;
+    case UI_LAYOUT:
+        if (index < ARRAY_COUNT(layout_labels)) return (UiChoice){.label = layout_labels[index], .value = p->layout == index ? "当前" : NULL};
+        break;
+    case UI_RESTART: case UI_SHUTDOWN:
+        return (UiChoice){.label = index ? "确认" : "取消"};
+    default: break;
+    }
+    return back;
+}
+
+const char *ui_reminder_text(const Ui *ui)
+{
+    return ui->reminder_source == UI_ALARMS ? demo_alarm : demo_prompt;
+}
+
+unsigned ui_backlight(const Ui *ui)
+{
+    if (ui->screen == UI_OFF) return 0;
+    if (ui->screen == UI_BRIGHTNESS || ui->screen == UI_ALBUM_BRIGHTNESS) return ui->level;
+    if (ui->screen == UI_STANDBY_CLOCK) return ui->prefs.brightness * 3 / 4;
+    if (ui->screen == UI_STANDBY_PHOTO) return ui->prefs.album_brightness;
+    return ui->prefs.brightness;
+}
+
+static unsigned wrapped(unsigned index, unsigned count, int direction)
+{
+    return direction < 0 ? (index + count - 1) % count : (index + 1) % count;
+}
+
+static void to_settings(Ui *ui, UiScreen from)
+{
+    for (unsigned i = 0; i < ARRAY_COUNT(settings); ++i) {
+        if (settings[i].target == from) {
+            show(ui, UI_SETTINGS, i);
+            return;
+        }
+    }
+    show(ui, UI_SETTINGS, 0);
+}
+
+static void web_code(Ui *ui)
+{
+    unsigned previous = ui->web_code;
+    do {
+        ui->random ^= ui->random << 13;
+        ui->random ^= ui->random >> 17;
+        ui->random ^= ui->random << 5;
+        ui->web_code = 100000 + ui->random % 900000;
+    } while (ui->web_code == previous);
+    ui->web_expires = ui->now + 60000;
+    ++ui->draw_revision;
+}
+
+static void enter_display(Ui *ui, UiScreen screen)
+{
+    ui->return_screen = ui->screen;
+    ui->return_focus = ui->focus;
+    show(ui, screen, 0);
+    if (screen == UI_STANDBY_PHOTO) {
+        ui->photo = ui->prefs.fixed_photo;
+        ui->photo_deadline = ui->now + ui_album_intervals[ui->prefs.album_interval] * 1000;
+    }
+}
+
+static void start_radio(Ui *ui)
+{
+    ui->radio = ui->signal ? RADIO_CONNECTING : RADIO_OFFLINE;
+    ui->radio_deadline = ui->now + 700;
+    ++ui->draw_revision;
+}
+
+void ui_set_signal(Ui *ui, unsigned signal)
+{
+    if (signal > 3 || signal == ui->signal) return;
+    ui->signal = (uint8_t)signal;
+    if (ui->radio != RADIO_STOPPED && (!signal || ui->radio == RADIO_OFFLINE)) start_radio(ui);
+    ++ui->draw_revision;
+}
+
+static void activate_menu(Ui *ui)
+{
+    if (ui->screen == UI_RADIO) {
+        if (ui->focus == UI_STATION_COUNT) {
+            ui->radio = RADIO_STOPPED;
+            show(ui, UI_HOME, 0);
+        } else if (ui->radio != RADIO_STOPPED && ui->focus == ui->radio_station) {
+            ui->radio = RADIO_STOPPED;
+            ++ui->draw_revision;
+        } else {
+            ui->radio_station = ui->focus;
+            start_radio(ui);
+        }
+        return;
+    }
+
+    UiScreen target = ui->screen == UI_HOME ? home[ui->focus].target : settings[ui->focus].target;
+    if (target == UI_CLOCK) {
+        enter_display(ui, target);
+        return;
+    }
+    if (target == UI_GALLERY) {
+        ui->picking_photo = false;
+        ui->photo = 0;
+    }
+    if (target == UI_WEB) web_code(ui);
+    if (target == UI_BRIGHTNESS) ui->level = ui->prefs.brightness;
+    if (target == UI_VOLUME) ui->level = ui->prefs.volume;
+    unsigned focus = 0;
+    if (target == UI_RADIO) focus = ui->radio_station;
+    else if (target == UI_HOME) focus = 2;
+    else if (target == UI_LAYOUT) focus = ui->prefs.layout;
+    show(ui, target, focus);
+}
+
+static void adjust(uint8_t *value, int direction, int minimum)
+{
+    int next = *value + direction * 10;
+    if (next < minimum) next = minimum;
+    if (next > 100) next = 100;
+    *value = (uint8_t)next;
+}
+
+static void change_settings(Ui *ui)
+{
+    UiPrefs *p = &ui->prefs;
+    switch (ui->screen) {
+    case UI_STANDBY_SETTINGS:
+        if (ui->focus == 0) p->standby_photo ^= 1;
+        else p->standby_delay = (p->standby_delay + 1) % ARRAY_COUNT(standby_seconds);
+        break;
+    case UI_CLOCK_SETTINGS:
+        if (ui->focus == 0) p->analog ^= 1;
+        else if (ui->focus == 1) p->hours12 ^= 1;
+        else p->seconds ^= 1;
+        break;
+    case UI_ALBUM_SETTINGS:
+        if (ui->focus == 0) p->album_rotate ^= 1;
+        else if (ui->focus == 2) {
+            ui->level = p->album_brightness;
+            show(ui, UI_ALBUM_BRIGHTNESS, 0);
+            return;
+        }
+        else if (p->album_rotate) p->album_interval = (p->album_interval + 1) % ARRAY_COUNT(ui_album_intervals);
+        else {
+            ui->picking_photo = true;
+            ui->photo = p->fixed_photo;
+            show(ui, UI_GALLERY, 0);
+            return;
+        }
+        break;
+    case UI_CHIME:
+        if (ui->focus == 1) return;
+        p->chime = (p->chime + 1) % ARRAY_COUNT(chime_labels);
+        break;
+    case UI_ALARMS: case UI_PROMPTS:
+        if (ui->focus == 1) {
+            ui->reminder_source = ui->screen;
+            show(ui, UI_REMINDER, 0);
+            return;
+        }
+        if (ui->screen == UI_ALARMS) p->alarms ^= 1;
+        else p->prompts ^= 1;
+        break;
+    case UI_LAYOUT:
+        p->layout = (uint8_t)ui->focus;
+        to_settings(ui, UI_LAYOUT);
+        break;
+    default: return;
+    }
+    ++ui->prefs_revision;
+    ++ui->draw_revision;
+}
+
+void ui_key(Ui *ui, UiKey key, uint64_t now)
+{
+    ui_tick(ui, now);
+    ui->idle_since = now;
+    if (ui->power != UI_NO_POWER_CHANGE || ui->screen == UI_SPLASH) return;
+    const int direction = key == UI_PREVIOUS ? -1 : 1;
+    switch (ui->screen) {
+    case UI_CLOCK: case UI_STANDBY_CLOCK: case UI_STANDBY_PHOTO:
+        show(ui, ui->return_screen, ui->return_focus);
+        return;
+    case UI_BRIGHTNESS: case UI_VOLUME: case UI_ALBUM_BRIGHTNESS:
+        if (key == UI_CONFIRM) {
+            if (ui->screen == UI_BRIGHTNESS) ui->prefs.brightness = ui->level;
+            else if (ui->screen == UI_VOLUME) ui->prefs.volume = ui->level;
+            else ui->prefs.album_brightness = ui->level;
+            ++ui->prefs_revision;
+            if (ui->screen == UI_ALBUM_BRIGHTNESS) show(ui, UI_ALBUM_SETTINGS, 2);
+            else to_settings(ui, ui->screen);
+        } else {
+            adjust(&ui->level, direction, ui->screen == UI_VOLUME ? 0 : 10);
+            ++ui->draw_revision;
+        }
+        return;
+    case UI_GALLERY:
+        if (key != UI_CONFIRM) {
+            ui->photo = wrapped(ui->photo, UI_PHOTO_COUNT, direction);
+            ++ui->draw_revision;
+        } else if (ui->picking_photo) {
+            ui->prefs.fixed_photo = (uint8_t)ui->photo;
+            ui->picking_photo = false;
+            ++ui->prefs_revision;
+            show(ui, UI_ALBUM_SETTINGS, 1);
+        } else show(ui, UI_HOME, 5);
+        return;
+    case UI_AI:
+        if (key == UI_NEXT) {
+            ui->dialogue = AI_IDLE;
+            show(ui, UI_HOME, 4);
+        } else if (key == UI_CONFIRM) {
+            ui->dialogue = ui->dialogue == AI_IDLE ? AI_LISTEN : AI_IDLE;
+            ui->deadline = now + 2400;
+            ++ui->draw_revision;
+        }
+        return;
+    case UI_LOCAL:
+        if (key == UI_CONFIRM) show(ui, UI_HOME, 1);
+        return;
+    case UI_WIFI: case UI_WEB:
+        if (key == UI_CONFIRM) {
+            ui->web_code = 0;
+            ui->web_expires = 0;
+            to_settings(ui, ui->screen);
+        }
+        return;
+    case UI_REMINDER:
+        if (key == UI_CONFIRM) show(ui, ui->reminder_source, 1);
+        return;
+    case UI_OFF: return;
+    default: break;
+    }
+
+    unsigned count = ui_count(ui);
+    if (key != UI_CONFIRM) {
+        ui->focus = wrapped(ui->focus, count, direction);
+        if (ui_is_menu(ui->screen) && (ui->screen == UI_RADIO || ui->prefs.layout == UI_CAROUSEL)) {
+            ui->carousel_step = (int8_t)direction;
+            ui->carousel_started = now;
+        }
+        ++ui->draw_revision;
+    } else if (ui_is_menu(ui->screen)) activate_menu(ui);
+    else if (ui->screen == UI_RESTART || ui->screen == UI_SHUTDOWN) {
+        if (ui->focus == 0) to_settings(ui, ui->screen);
+        else {
+            ui->power = ui->screen == UI_RESTART ? UI_POWER_RESTART : UI_POWER_SLEEP;
+            show(ui, UI_OFF, 0);
+        }
+    } else if (ui->focus == count - 1) to_settings(ui, ui->screen);
+    else change_settings(ui);
+}
+
+void ui_tick(Ui *ui, uint64_t now)
+{
+    ui->now = now;
+    if (ui->screen == UI_SPLASH && now >= ui->deadline) show(ui, UI_HOME, 0);
+    if (ui->carousel_step && now - ui->carousel_started >= UI_CAROUSEL_MS) {
+        ui->carousel_step = 0;
+        ++ui->draw_revision;
+    }
+    if (ui->screen == UI_AI && ui->dialogue != AI_IDLE && now >= ui->deadline) {
+        static const uint8_t next[] = {AI_IDLE, AI_THINK, AI_REPLY, AI_LISTEN};
+        ui->dialogue = next[ui->dialogue];
+        ui->deadline = now + (ui->dialogue == AI_THINK ? 1500 : 2400);
+        ++ui->draw_revision;
+    }
+    if (ui->radio == RADIO_CONNECTING && now >= ui->radio_deadline) {
+        ui->radio = RADIO_ONLINE;
+        ++ui->draw_revision;
+    }
+    if (ui->screen == UI_WEB && now >= ui->web_expires) web_code(ui);
+    if (ui->screen == UI_STANDBY_PHOTO && ui->prefs.album_rotate && now >= ui->photo_deadline) {
+        ui->photo = wrapped(ui->photo, UI_PHOTO_COUNT, 1);
+        ui->photo_deadline = now + ui_album_intervals[ui->prefs.album_interval] * 1000;
+        ++ui->draw_revision;
+    }
+    const uint64_t idle = (uint64_t)standby_seconds[ui->prefs.standby_delay] * 1000;
+    if (idle && now - ui->idle_since >= idle && ui->screen != UI_OFF && ui->screen != UI_SPLASH &&
+        ui->screen != UI_CLOCK && ui->screen != UI_STANDBY_CLOCK && ui->screen != UI_STANDBY_PHOTO &&
+        ui->screen != UI_WEB && ui->screen != UI_WIFI && !(ui->screen == UI_AI && ui->dialogue != AI_IDLE)) {
+        enter_display(ui, ui->prefs.standby_photo ? UI_STANDBY_PHOTO : UI_STANDBY_CLOCK);
+    }
+}
