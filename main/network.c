@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_check.h"
 #include "esp_event.h"
@@ -38,6 +39,7 @@ static atomic_uint_least32_t pin;
 static atomic_uint_least32_t local_address;
 static atomic_uint_least32_t station_leases;
 static atomic_bool station_has_lease;
+static atomic_bool time_sync_pending;
 static uint32_t trial_lease;
 static unsigned attempts, last_pin;
 
@@ -97,6 +99,26 @@ static void got_station_lease(void *context, esp_event_base_t base, int32_t id, 
 static void lost_station_lease(void *context, esp_event_base_t base, int32_t id, void *data)
 {
     atomic_store(&station_has_lease, false);
+}
+
+static void time_synchronized(struct timeval *time_value)
+{
+    atomic_store(&time_sync_pending, true);
+}
+
+static void report_time_sync(void)
+{
+    if (!atomic_exchange(&time_sync_pending, false)) return;
+
+    time_t utc = time(NULL);
+    struct tm calendar;
+    char stamp[21];
+    if (!gmtime_r(&utc, &calendar) || !strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &calendar)) return;
+
+    unsigned primary = 0, fallback = 0;
+    esp_netif_sntp_reachability(0, &primary);
+    esp_netif_sntp_reachability(1, &fallback);
+    ESP_LOGI(TAG, "SNTP synchronized: %s, reachability primary=0x%02x fallback=0x%02x", stamp, primary, fallback);
 }
 
 esp_err_t network_init(void)
@@ -399,9 +421,14 @@ unsigned network_update(const Ui *ui, UiDisplayData *display)
         station_retry_at = ui->now + 5000;
     }
     if (connected && !sntp_started) {
-        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
+            2, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com"));
+        config.sync_cb = time_synchronized;
+        config.wait_for_sync = false;
         sntp_started = esp_netif_sntp_init(&config) == ESP_OK;
+        if (sntp_started) ESP_LOGI(TAG, "SNTP started: %s, fallback %s", config.servers[0], config.servers[1]);
     }
+    report_time_sync();
     if (ui->screen == UI_WEB) {
         if (service == UI_WEB && (!connected || atomic_load(&local_address) != info.ip.addr)) stop_server();
         if (connected && service == UI_OFF && ui->now >= service_retry_at) {
