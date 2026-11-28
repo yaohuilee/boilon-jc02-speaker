@@ -288,7 +288,7 @@ static void draw_frame(uint16_t *frame, const Ui *ui, const struct tm *clock, in
     if (battery >= 0) snprintf(value, sizeof(value), "%d%%", battery);
     else snprintf(value, sizeof(value), "--");
     center(frame, value, 187, 17, 1, TEXT);
-    volume_icon(frame, ui->screen == UI_VOLUME ? ui->level : ui->prefs.volume);
+    volume_icon(frame, ui_volume(ui));
     if (clock) snprintf(value, sizeof(value), "%02d:%02d", clock->tm_hour, clock->tm_min);
     else snprintf(value, sizeof(value), "--:--");
     center(frame, value, 120, 266, 1, TEXT);
@@ -355,18 +355,36 @@ static void menu(uint16_t *frame, const Ui *ui)
     }
 }
 
+static void level_meter(uint16_t *frame, int y, unsigned level)
+{
+    rounded(frame, 42, y, 156, 10, 5, EDGE, EDGE, OUTLINE);
+    rectangle(frame, 45, y + 3, 150 * (int)level / 100, 4, HONEY);
+}
+
 static void radio_summary(uint16_t *frame, const Ui *ui)
 {
-    static const char *const label[] = {"已停止", "正在连接", "模拟直播", "Wi-Fi 未连接"};
-    static const uint16_t color[] = {MUTED, GOLD, MINT, CORAL};
+    static const char *const label[] = {"已停止", "正在连接", "直播中", "Wi-Fi 未连接", "缓冲中", "暂无法播放"};
+    static const uint16_t color[] = {MUTED, GOLD, MINT, CORAL, GOLD, CORAL};
     char summary[64];
     if (ui->radio == RADIO_STOPPED) snprintf(summary, sizeof(summary), "%s", label[ui->radio]);
     else snprintf(summary, sizeof(summary), "%s · %s", ui_stations[ui->radio_station], label[ui->radio]);
     center(frame, summary, 120, 209, 1, color[ui->radio]);
+    if (ui->radio_volume) {
+        char value[12];
+        snprintf(value, sizeof(value), "%u%%", ui_volume(ui));
+        rounded(frame, 24, 62, 192, 137, 13, PANEL, EDGE, GOLD);
+        center(frame, "音量", 120, 72, 1, CREAM);
+        center(frame, value, 120, 96, 2, GOLD);
+        level_meter(frame, 141, ui_volume(ui));
+        center(frame, "中键减 · 下键加", 120, 165, 1, TEXT);
+        center(frame, "上键确认返回", 120, 230, 1, GOLD);
+        return;
+    }
     const char *action = "上键播放";
     if (ui->focus == UI_STATION_COUNT) action = "上键返回";
-    else if (ui->radio != RADIO_STOPPED) action = ui->focus == ui->radio_station ? "上键停止" : "上键切台";
-    center(frame, action, 120, 230, 1, GOLD);
+    else if (ui->radio != RADIO_STOPPED) action = ui->focus == (unsigned)ui->radio_station ? "上键停止" : "上键切台";
+    snprintf(summary, sizeof(summary), "%s · 长按音量", action);
+    center(frame, summary, 120, 230, 1, GOLD);
 }
 
 static void options(uint16_t *frame, const Ui *ui)
@@ -515,8 +533,7 @@ static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
         char value[12];
         snprintf(value, sizeof(value), "%d%%", level);
         center(frame, value, 120, 102, 2, GOLD);
-        rounded(frame, 42, 151, 156, 10, 5, EDGE, EDGE, OUTLINE);
-        rectangle(frame, 45, 154, 150 * level / 100, 4, HONEY);
+        level_meter(frame, 151, (unsigned)level);
         center(frame, "中键减 · 下键加", 120, 181, 1, TEXT);
         center(frame, "上键确认返回", 120, 229, 1, GOLD);
         break;

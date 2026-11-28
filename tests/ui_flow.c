@@ -75,21 +75,71 @@ static void radio(void)
     assert(ui.radio == RADIO_OFFLINE);
     ui_set_signal(&ui, 3);
     assert(ui.radio == RADIO_CONNECTING);
-    wait_ms(700);
+    wait_ms(1000);
+    assert(ui.radio == RADIO_CONNECTING);
+    uint32_t epoch = ui.radio_epoch;
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
     assert(ui.radio == RADIO_ONLINE);
     snapshot("radio");
     key(UI_NEXT);
-    assert(ui.radio_station == 0 && ui.focus == 1 && ui.carousel_step == 1);
+    assert(ui.radio_station == STATION_ECONOMY && ui.focus == STATION_CHINA &&
+           ui.radio == RADIO_ONLINE && ui.carousel_step == 1 && ui.radio_epoch == epoch);
     label("中国之声");
+    const unsigned saved_volume = ui.prefs.volume;
+    const unsigned saved_revision = ui.prefs_revision;
+    key(UI_CONFIRM_HOLD);
+    assert(ui.radio_volume && ui_volume(&ui) == saved_volume);
+    key(UI_PREVIOUS);
+    assert(ui_volume(&ui) == saved_volume - 10 && ui.prefs.volume == saved_volume);
+    assert(ui.radio_station == STATION_ECONOMY && ui.focus == STATION_CHINA &&
+           ui.radio == RADIO_ONLINE && ui.radio_epoch == epoch && ui.prefs_revision == saved_revision);
+    snapshot("radio-volume");
     key(UI_CONFIRM);
-    assert(ui.radio_station == 1 && ui.radio == RADIO_CONNECTING);
+    assert(!ui.radio_volume && ui.prefs.volume == saved_volume - 10 &&
+           ui.prefs_revision == saved_revision + 1 && ui.radio_epoch == epoch);
+    key(UI_CONFIRM);
+    assert(ui.radio_station == STATION_CHINA && ui.radio == RADIO_CONNECTING && ui.radio_epoch != epoch);
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
+    assert(ui.radio == RADIO_CONNECTING);
+    epoch = ui.radio_epoch;
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_CLOCK && ui_radio_volume_available(&ui));
+    key(UI_CONFIRM_HOLD);
+    assert(ui.screen == UI_RADIO && ui.radio_volume && ui.focus == STATION_CHINA && ui.radio_epoch == epoch);
+    key(UI_NEXT);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_CLOCK && ui_volume(&ui) == saved_volume);
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_RADIO && ui.radio_volume);
+    key(UI_CONFIRM);
+    assert(!ui.radio_volume && ui.prefs.volume == saved_volume && ui.radio_epoch == epoch);
+
+    key(UI_NEXT);
+    label("音乐之声");
+    assert(ui.radio_station == STATION_CHINA && ui.radio_epoch == epoch);
+    key(UI_CONFIRM);
+    assert(ui.radio_station == STATION_MUSIC && ui.radio == RADIO_CONNECTING && ui.radio_epoch != epoch);
+    epoch = ui.radio_epoch;
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
     key(UI_CONFIRM);
     assert(ui.radio == RADIO_STOPPED);
-    wait_ms(900);
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
     assert(ui.radio == RADIO_STOPPED);
+    key(UI_CONFIRM);
+    epoch = ui.radio_epoch;
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
+    ui_set_signal(&ui, 0);
+    assert(ui.radio == RADIO_OFFLINE && ui.radio_epoch != epoch);
+    ui_set_signal(&ui, 3);
+    assert(ui.radio == RADIO_CONNECTING && ui.radio_station == STATION_MUSIC);
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
+    assert(ui.radio == RADIO_CONNECTING);
+    ui_radio_feedback(&ui, ui.radio_epoch, RADIO_BUFFERING);
+    assert(ui.radio == RADIO_BUFFERING);
     open("返回", UI_HOME);
     open("收音机", UI_RADIO);
-    label("中国之声");
+    label("音乐之声");
     open("返回", UI_HOME);
 }
 

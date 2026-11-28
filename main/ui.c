@@ -4,7 +4,11 @@
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-const char *const ui_stations[] = {"经济之声", "中国之声", "音乐之声"};
+const char *const ui_stations[] = {
+    [STATION_ECONOMY] = "经济之声",
+    [STATION_CHINA] = "中国之声",
+    [STATION_MUSIC] = "音乐之声",
+};
 const char *const ui_photos[] = {"高山湖泊", "金盏花", "轨道动图"};
 const unsigned ui_album_intervals[] = {3, 5, 8, 10, 15, 30, 60};
 static const unsigned standby_seconds[] = {15, 30, 60, 120, 300, 0};
@@ -168,6 +172,18 @@ unsigned ui_backlight(const Ui *ui)
     return ui->prefs.brightness;
 }
 
+unsigned ui_volume(const Ui *ui)
+{
+    return ui->screen == UI_VOLUME || ui->radio_volume ? ui->level : ui->prefs.volume;
+}
+
+bool ui_radio_volume_available(const Ui *ui)
+{
+    return ui->screen == UI_RADIO ||
+           ((ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) &&
+            ui->return_screen == UI_RADIO && ui->radio != RADIO_STOPPED);
+}
+
 static unsigned wrapped(unsigned index, unsigned count, int direction)
 {
     return direction < 0 ? (index + count - 1) % count : (index + 1) % count;
@@ -211,7 +227,15 @@ static void enter_display(Ui *ui, UiScreen screen)
 static void start_radio(Ui *ui)
 {
     ui->radio = ui->signal ? RADIO_CONNECTING : RADIO_OFFLINE;
-    ui->radio_deadline = ui->now + 700;
+    ++ui->radio_epoch;
+    ++ui->draw_revision;
+}
+
+void ui_radio_feedback(Ui *ui, uint32_t epoch, UiRadio state)
+{
+    if (epoch != ui->radio_epoch || ui->radio == RADIO_STOPPED || ui->radio == RADIO_OFFLINE ||
+        state == ui->radio || state == RADIO_STOPPED || state == RADIO_OFFLINE) return;
+    ui->radio = state;
     ++ui->draw_revision;
 }
 
@@ -228,12 +252,14 @@ static void activate_menu(Ui *ui)
     if (ui->screen == UI_RADIO) {
         if (ui->focus == UI_STATION_COUNT) {
             ui->radio = RADIO_STOPPED;
+            ++ui->radio_epoch;
             show(ui, UI_HOME, 0);
-        } else if (ui->radio != RADIO_STOPPED && ui->focus == ui->radio_station) {
+        } else if (ui->radio != RADIO_STOPPED && ui->focus == (unsigned)ui->radio_station) {
             ui->radio = RADIO_STOPPED;
+            ++ui->radio_epoch;
             ++ui->draw_revision;
         } else {
-            ui->radio_station = ui->focus;
+            ui->radio_station = (UiStation)ui->focus;
             start_radio(ui);
         }
         return;
@@ -322,10 +348,32 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     ui_tick(ui, now);
     ui->idle_since = now;
     if (ui->power != UI_NO_POWER_CHANGE || ui->screen == UI_SPLASH) return;
+    if (key == UI_CONFIRM_HOLD) {
+        if (ui_radio_volume_available(ui)) {
+            if (ui->screen != UI_RADIO) show(ui, UI_RADIO, ui->return_focus);
+            if (!ui->radio_volume) {
+                ui->level = ui->prefs.volume;
+                ui->radio_volume = true;
+                ++ui->draw_revision;
+            }
+        }
+        return;
+    }
     const int direction = key == UI_PREVIOUS ? -1 : 1;
     switch (ui->screen) {
     case UI_CLOCK: case UI_STANDBY_CLOCK: case UI_STANDBY_PHOTO:
         show(ui, ui->return_screen, ui->return_focus);
+        return;
+    case UI_RADIO:
+        if (!ui->radio_volume) break;
+        if (key == UI_CONFIRM) {
+            if (ui->prefs.volume != ui->level) {
+                ui->prefs.volume = ui->level;
+                ++ui->prefs_revision;
+            }
+            ui->radio_volume = false;
+        } else adjust(&ui->level, direction, 0);
+        ++ui->draw_revision;
         return;
     case UI_BRIGHTNESS: case UI_VOLUME: case UI_ALBUM_BRIGHTNESS:
         if (key == UI_CONFIRM) {
@@ -409,10 +457,6 @@ void ui_tick(Ui *ui, uint64_t now)
         static const uint8_t next[] = {AI_IDLE, AI_THINK, AI_REPLY, AI_LISTEN};
         ui->dialogue = next[ui->dialogue];
         ui->deadline = now + (ui->dialogue == AI_THINK ? 1500 : 2400);
-        ++ui->draw_revision;
-    }
-    if (ui->radio == RADIO_CONNECTING && now >= ui->radio_deadline) {
-        ui->radio = RADIO_ONLINE;
         ++ui->draw_revision;
     }
     if (ui->screen == UI_WEB && now >= ui->web_expires) web_code(ui);

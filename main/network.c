@@ -16,6 +16,7 @@
 #include "freertos/queue.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 #include "vendor/qrcodegen.h"
 
 enum { WEB_PORT = 8080, MAX_QR_VERSION = 3, MAX_QR_SIZE = 29 };
@@ -71,6 +72,22 @@ static void load_network(void)
     nvs_close(nvs);
 }
 
+static void load_previous_radio_network(void)
+{
+    // Earlier bench firmware stored its station in a separate partition at this address.
+    if (*saved.ssid || nvs_flash_init_partition("radio_wifi") != ESP_OK) return;
+    nvs_handle_t nvs;
+    if (nvs_open_from_partition("radio_wifi", "radio", NVS_READONLY, &nvs) != ESP_OK) return;
+    NetworkCredentials previous = {0};
+    size_t ssid_size = sizeof(previous.ssid);
+    size_t password_size = sizeof(previous.password);
+    if (nvs_get_str(nvs, "ssid", previous.ssid, &ssid_size) == ESP_OK &&
+        nvs_get_str(nvs, "password", previous.password, &password_size) == ESP_OK) {
+        saved = previous;
+    }
+    nvs_close(nvs);
+}
+
 static void got_station_lease(void *context, esp_event_base_t base, int32_t id, void *data)
 {
     atomic_fetch_add(&station_leases, 1);
@@ -103,6 +120,7 @@ esp_err_t network_init(void)
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "station mode");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Wi-Fi start");
     load_network();
+    load_previous_radio_network();
     uint8_t mac[6];
     ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP), TAG, "hotspot ID");
     snprintf(hotspot, sizeof(hotspot), "BOILON-JC02-%02X%02X", mac[4], mac[5]);
