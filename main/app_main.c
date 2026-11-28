@@ -3,7 +3,9 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "audio.h"
 #include "board.h"
+#include "chime.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
@@ -18,13 +20,19 @@
 #include "radio.h"
 #include "render.h"
 #include "ui.h"
+#include "voice/device_tools.h"
+#include "voice/voice.h"
+#ifdef CONFIG_JC02_DEBUG_KEYS
+#include "debug_keys.h"
+#endif
 
 enum { PREFS_VERSION = 1, KEY_POLL_MS = 5, DEBOUNCE_MS = 20, TOP_HOLD_MS = 650 };
 static const char *const TAG = "jc02";
 static QueueHandle_t events;
-static atomic_bool radio_hold_allowed;
+static atomic_bool volume_hold_allowed;
 extern const uint8_t alpine[] asm("_binary_alpine_rgb565_start");
 extern const uint8_t calendula[] asm("_binary_calendula_rgb565_start");
+extern const uint8_t caption_font[] asm("_binary_caption_font_bin_start");
 extern const uint8_t orbit[] asm("_binary_orbit_rgb565_start");
 
 typedef struct { uint8_t version; UiPrefs value; } StoredPrefs;
@@ -76,7 +84,7 @@ static void buttons(void *context)
             }
             if (level != keys[i].stable && now - keys[i].since >= DEBOUNCE_MS) {
                 keys[i].stable = level;
-                if (i == UI_CONFIRM && level && atomic_load(&radio_hold_allowed)) {
+                if (i == UI_CONFIRM && level && atomic_load(&volume_hold_allowed)) {
                     top_deferred = true;
                     top_pressed_at = now;
                 } else if (level || (i == UI_CONFIRM && top_deferred)) {
@@ -114,7 +122,10 @@ void app_main(void)
     if (nvs_status != ESP_OK) ESP_LOGW(TAG, "Settings storage unavailable: %s", esp_err_to_name(nvs_status));
     esp_err_t net_status = network_init();
     if (net_status != ESP_OK) ESP_LOGW(TAG, "Network unavailable: %s", esp_err_to_name(net_status));
+    board_audio_init();
     ESP_ERROR_CHECK_WITHOUT_ABORT(radio_init());
+    ESP_ERROR_CHECK_WITHOUT_ABORT(voice_init());
+    ESP_ERROR_CHECK_WITHOUT_ABORT(chime_init());
 
     uint16_t *frame = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(frame ? ESP_OK : ESP_ERR_NO_MEM);
@@ -122,19 +133,32 @@ void app_main(void)
     ESP_ERROR_CHECK(events ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreate(buttons, "keys", 2048, NULL, 6, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
-    Ui ui;
+    static Ui ui;
     UiPrefs prefs = load_prefs();
-    UiDisplayData display = {.battery = -1, .photos = {alpine, calendula, orbit}};
+    UiDisplayData display = {.battery = -1, .photos = {alpine, calendula, orbit}, .caption_font = caption_font};
     ui_init(&ui, &prefs, monotonic_ms(), esp_random());
+#ifdef CONFIG_JC02_DEBUG_KEYS
+    ESP_ERROR_CHECK_WITHOUT_ABORT(debug_keys_init());
+#endif
     unsigned rendered = 0, persisted = 0, previous_light = 0;
     uint64_t update_net_at = 0, battery_at = 0, next_frame_at = 0;
     time_t previous_clock = -1;
+    bool last_eyes_animated = false;
     for (;;) {
         UiKey key;
-        bool key_event = xQueueReceive(events, &key, pdMS_TO_TICKS(25)) == pdTRUE;
+        TickType_t wait_ticks = pdMS_TO_TICKS(25);
+        if (ui_eyes_animated(&ui)) {
+            const uint64_t before_wait = monotonic_ms();
+            if (before_wait >= next_frame_at) wait_ticks = 0;
+            else if (next_frame_at - before_wait < 25) {
+                wait_ticks = pdMS_TO_TICKS(next_frame_at - before_wait) + 1;
+            }
+        }
+        bool key_event = xQueueReceive(events, &key, wait_ticks) == pdTRUE;
         uint64_t now = monotonic_ms();
         UiScreen previous_screen = ui.screen;
-        const bool volume_was_open = ui.radio_volume;
+        if (ui.screen == UI_CHIME && chime_preview_playing()) ui.idle_since = now;
+        const bool volume_was_open = ui.volume_overlay;
         const unsigned previous_volume = ui_volume(&ui);
         unsigned previous_code = ui.web_code;
         if (ui.screen == UI_WEB || key_event) {
@@ -143,18 +167,24 @@ void app_main(void)
         }
         if (key_event) ui_key(&ui, key, now);
         else ui_tick(&ui, now);
-        atomic_store(&radio_hold_allowed, ui_radio_volume_available(&ui));
-        if (volume_was_open != ui.radio_volume || (ui.radio_volume && previous_volume != ui_volume(&ui))) {
-            ESP_LOGI(TAG, "Radio volume %s: %u%%, stream=%" PRIu32,
-                     ui.radio_volume ? (volume_was_open ? "preview" : "opened") : "confirmed",
-                     ui_volume(&ui), ui.radio_epoch);
+        voice_device_tools_update(&ui, display.battery);
+        atomic_store(&volume_hold_allowed, ui_quick_volume_available(&ui));
+        if (volume_was_open != ui.volume_overlay || (ui.volume_overlay && previous_volume != ui_volume(&ui))) {
+            const char *action = ui.volume_overlay ? (volume_was_open ? "preview" : "opened") : "confirmed";
+            if (ui.screen == UI_AI) ESP_LOGI(TAG, "AI volume %s: %u%%", action, ui_volume(&ui));
+            else if (ui.screen == UI_RADIO) {
+                ESP_LOGI(TAG, "Radio volume %s: %u%%, stream=%" PRIu32, action, ui_volume(&ui), ui.radio_epoch);
+            }
         }
         if (ui.prefs_revision != persisted && (ui.power != UI_NO_POWER_CHANGE || now - ui.idle_since >= 750)) {
             esp_err_t saved = save_prefs(&ui.prefs);
             if (saved != ESP_OK) ESP_LOGW(TAG, "Could not save settings: %s", esp_err_to_name(saved));
             persisted = ui.prefs_revision;
         }
-        if (ui.power != UI_NO_POWER_CHANGE) transition_power(ui.power);
+        if (ui.power != UI_NO_POWER_CHANGE) {
+            chime_update(0, UI_CHIME_OFF, 0, true, false, false);
+            transition_power(ui.power);
+        }
 
         if (now >= update_net_at || ui.screen != previous_screen || ui.web_code != previous_code) {
             const bool had_access = display.hotspot || display.web_url;
@@ -163,8 +193,30 @@ void app_main(void)
             update_net_at = now + 250;
         }
         const bool play = ui.radio != RADIO_STOPPED && ui.radio != RADIO_OFFLINE;
+        const time_t clock = time(NULL);
+        chime_update(clock, ui.prefs.chime, ui_volume(&ui), play || ui.voice_active,
+                     ui.screen == UI_CHIME, ui.chime_preview);
+        ui.chime_preview = false;
         radio_request(ui.radio_epoch, ui.radio_station, play, ui_volume(&ui));
         if (play) ui_radio_feedback(&ui, ui.radio_epoch, radio_feedback(ui.radio_epoch));
+        voice_volume(ui_volume(&ui));
+        if ((previous_screen == UI_AI) != (ui.screen == UI_AI)) voice_page(ui.screen == UI_AI);
+        if (ui.voice_action != UI_VOICE_NONE) {
+            if (ui.screen == UI_AI) voice_command(ui.voice_session, ui.voice_action);
+            ui.voice_action = UI_VOICE_NONE;
+        }
+        if (ui.voice_active) {
+            UiDialogue state;
+            char code[UI_VOICE_CODE_SIZE];
+            static UiVoiceCaptions captions;
+            if (voice_status(ui.voice_session, &state, code, &captions)) {
+                ui_voice_captions(&ui, ui.voice_session, &captions);
+                ui_voice_feedback(&ui, ui.voice_session, state, code);
+            }
+        }
+#ifdef CONFIG_JC02_DEBUG_KEYS
+        debug_keys_poll(events, &ui);
+#endif
         if (now >= battery_at) {
             int battery = board_battery();
             if (battery != display.battery) ++ui.draw_revision;
@@ -172,23 +224,31 @@ void app_main(void)
             battery_at = now + 10000;
         }
         unsigned light = ui_backlight(&ui);
-        time_t clock = time(NULL);
         bool full_clock = ui.screen == UI_CLOCK || ui.screen == UI_STANDBY_CLOCK;
         time_t clock_step = full_clock && ui.prefs.seconds ? clock : clock / 60;
         bool clock_changed = clock_step != previous_clock;
-        bool live_frame = ui.carousel_step ||
+        const bool animated_eyes = ui_eyes_animated(&ui);
+        const bool refresh_eyes = animated_eyes || (last_eyes_animated && ui.screen == UI_AI && !ui.volume_overlay);
+        bool live_frame = refresh_eyes || ui.carousel_step ||
                           ((ui.screen == UI_GALLERY || ui.screen == UI_STANDBY_PHOTO) && ui.photo == 2) ||
                           ui.screen == UI_WEB;
-        if (rendered != ui.draw_revision || clock_changed || (live_frame && now >= next_frame_at)) {
-            ui_render(frame, &ui, clock, &display);
-            ESP_ERROR_CHECK(board_present(frame));
+        const bool full_redraw = rendered != ui.draw_revision || clock_changed;
+        if (full_redraw || (live_frame && now >= next_frame_at)) {
+            if (refresh_eyes && !full_redraw) {
+                ui_render_eyes(frame, &ui);
+                ESP_ERROR_CHECK(board_present_rows(frame, UI_EYES_TOP, UI_EYES_BOTTOM));
+            } else {
+                ui_render(frame, &ui, clock, &display);
+                ESP_ERROR_CHECK(board_present(frame));
+            }
             if (!rendered || ui.screen != previous_screen || key_event) {
                 ESP_LOGI(TAG, "LCD frame ok, view=%u '%s', focus=%u, backlight=%u%%",
                          (unsigned)ui.screen, ui_title(ui.screen), ui.focus, light);
             }
             rendered = ui.draw_revision;
             previous_clock = clock_step;
-            next_frame_at = now + (ui.screen == UI_WEB ? 250 : 65);
+            last_eyes_animated = animated_eyes;
+            next_frame_at = now + (animated_eyes ? 45 : (ui.screen == UI_WEB ? 250 : 65));
         }
         if (light != previous_light) {
             ESP_ERROR_CHECK(board_backlight(light));

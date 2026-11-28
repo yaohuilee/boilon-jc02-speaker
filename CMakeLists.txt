@@ -1,3 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(jc02)
+
+idf_build_get_property(build_dir BUILD_DIR)
+set(tts_model "${build_dir}/tts-xiaole/esp_tts_voice_data_xiaole.dat")
+partition_table_get_partition_info(tts_capacity "--partition-name voice_data" "size")
+file(SIZE "${tts_model}" tts_model_size)
+if(NOT tts_capacity OR tts_model_size GREATER tts_capacity)
+    message(FATAL_ERROR "Xiaole voice image does not fit the voice_data partition")
+endif()
+esptool_py_flash_to_partition(flash voice_data "${tts_model}")

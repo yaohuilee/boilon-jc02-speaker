@@ -381,6 +381,15 @@ static void start_web(uint32_t ip)
     last_pin = 0;
 }
 
+bool network_station_ipv4(char address[NETWORK_IPV4_TEXT_SIZE])
+{
+    esp_netif_ip_info_t info;
+    if (!station || !atomic_load(&station_has_lease) ||
+        esp_netif_get_ip_info(station, &info) != ESP_OK || !info.ip.addr) return false;
+    snprintf(address, NETWORK_IPV4_TEXT_SIZE, IPSTR, IP2STR(&info.ip));
+    return true;
+}
+
 unsigned network_update(const Ui *ui, UiDisplayData *display)
 {
     display->hotspot = display->hotspot_password = display->web_url = NULL;

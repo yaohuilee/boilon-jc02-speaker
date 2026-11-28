@@ -20,6 +20,8 @@
 
 换回正常使用版后，现场用实体按键复测。长按调音量、短按确认返回均正常，直播全程未中断。
 
+后续版本改用共用 ES8311 驱动。用户确认从小智对话返回收音机后仍能播放，未听到明显爆音。整点报时与收音机同时请求音频时，收音机优先，冲突场景仍待实机复测。[共用音频与报时](voice-and-chime.md)
+
 2026-11-22，测试固件用 JC-02 自带的 2.4 GHz Wi-Fi 直接从央广拉流。使用的 **CNR 经济之声**入口为 `http://ngcdn002.cnr.cn/live/jjzs/index.m3u8`。当日电脑端确认 HLS 媒体列表约每 10 秒一片，MPEG-TS 中为 **AAC-LC、48 kHz、双声道**。直播地址和编码可能随服务调整。[广播源清单](https://github.com/qist/tvbox/blob/master/radio.txt) · [M3U 清单](https://github.com/fanmingming/live/blob/main/radio/m3u/index.m3u)
 
 ## 11 月 22 日测试固件

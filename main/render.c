@@ -11,6 +11,7 @@ typedef struct { uint16_t code, offset; uint8_t width; } Glyph;
 #define RGB(r, g, b) ((uint16_t)((((r) & 248) << 8) | (((g) & 252) << 3) | ((b) >> 3)))
 #define EDGE RGB(11, 30, 43)
 #define GLOW RGB(36, 68, 84)
+#define AI_BACKGROUND RGB(20, 44, 57)
 #define PANEL RGB(42, 71, 87)
 #define OUTLINE RGB(100, 127, 141)
 #define TEXT RGB(220, 232, 237)
@@ -25,6 +26,7 @@ typedef struct { uint16_t code, offset; uint8_t width; } Glyph;
 
 enum { BOX_X = 12, BOX_Y = 40, BOX = 216, FONT_HEIGHT = 18, PHOTO_SIZE = 180,
        GIF_FRAMES = 10, GIF_FRAME_MS = 210 };
+enum { FOOTER_TEXT_Y = 272, FOOTER_INSET = 40 };
 
 static int smaller(int a, int b) { return a < b ? a : b; }
 static int larger(int a, int b) { return a > b ? a : b; }
@@ -146,105 +148,173 @@ static void center(uint16_t *frame, const char *text, int x, int y, int scale, u
     text_at(frame, text, x - measure(text, scale) / 2, y, scale, color);
 }
 
-static void icon(uint16_t *frame, UiIcon symbol, int x, int y, uint16_t color)
+static const uint8_t *caption_glyph(const uint8_t *font, unsigned code)
 {
-    y += 9;
+    if (!font) return NULL;
+    size_t index;
+    if (code >= 0x4e00 && code < 0xa000) index = code - 0x4e00;
+    else if (code >= 0x3000 && code < 0x3040) index = 0x5200 + code - 0x3000;
+    else if (code >= 0xff00 && code < 0xfff0) index = 0x5240 + code - 0xff00;
+    else return NULL;
+    return font + index * FONT_HEIGHT * 2;
+}
+
+static const char *caption_line(uint16_t *frame, const uint8_t *font, const char *text, int y)
+{
+    enum { CAPTION_X = 56, CAPTION_RIGHT = 224 };
+    int x = CAPTION_X;
+    while (*text == ' ') ++text;
+    while (*text) {
+        const char *following = text;
+        const unsigned code = next_code(&following);
+        const uint8_t *cjk = caption_glyph(font, code);
+        const Glyph *fallback = cjk ? NULL : find_glyph(code);
+        const int width = cjk ? 15 : fallback->width;
+        if (x + width > CAPTION_RIGHT) break;
+        if (frame) {
+            for (int row = 0; row < FONT_HEIGHT; ++row) {
+                const unsigned bits = cjk ? cjk[row * 2] | (unsigned)cjk[row * 2 + 1] << 8
+                                          : glyph_rows[fallback->offset + row];
+                for (int col = 0; col < width; ++col) {
+                    if (bits & (1u << col)) pixel(frame, x + col, y + row, TEXT);
+                }
+            }
+        }
+        x += width;
+        text = following;
+    }
+    while (*text == ' ') ++text;
+    return text;
+}
+
+static int caption(uint16_t *frame, const uint8_t *font, const char *speaker, const char *text,
+                   int y, uint16_t color, uint64_t page)
+{
+    if (!*text) return 0;
+    while (page--) {
+        const char *next = caption_line(NULL, font, caption_line(NULL, font, text, 0), 0);
+        if (!*next) break;
+        text = next;
+    }
+    text_at(frame, speaker, 16, y, 1, color);
+    const char *next = caption_line(frame, font, text, y);
+    if (!*next) return 19;
+    caption_line(frame, font, next, y + 19);
+    return 38;
+}
+
+static void icon(uint16_t *frame, UiIcon symbol, int x, int y, int size, uint16_t color)
+{
+#define ICON_X(offset) (x + (offset) * size / 18)
+#define ICON_Y(offset) (y + (offset) * size / 18)
+#define ICON_SIZE(length) (((length) * size + 9) / 18)
+#define ICON_LINE(x1, y1, x2, y2) line(frame, ICON_X(x1), ICON_Y(y1), ICON_X(x2), ICON_Y(y2), color)
+#define ICON_CIRCLE(dx, dy, radius, stroke) circle(frame, ICON_X(dx), ICON_Y(dy), ICON_SIZE(radius), ICON_SIZE(stroke), color)
     switch (symbol) {
     case ICON_RADIO:
-        circle(frame, x, y, 8, 1, color);
-        circle(frame, x, y, 4, 4, color);
+        ICON_CIRCLE(0, 0, 8, 1);
+        ICON_CIRCLE(0, 0, 4, 4);
         break;
     case ICON_MUSIC: case ICON_AUDIO:
-        line(frame, x - 2, y + 5, x - 2, y - 7, color);
-        line(frame, x - 1, y - 7, x + 6, y - 9, color);
-        line(frame, x + 6, y - 9, x + 6, y + 2, color);
-        circle(frame, x - 4, y + 6, 2, 2, color);
-        circle(frame, x + 4, y + 3, 2, 2, color);
+        ICON_LINE(-2, 5, -2, -7);
+        ICON_LINE(-1, -7, 6, -9);
+        ICON_LINE(6, -9, 6, 2);
+        ICON_CIRCLE(-4, 6, 2, 2);
+        ICON_CIRCLE(4, 3, 2, 2);
         break;
     case ICON_SETTINGS: case ICON_SUN:
-        circle(frame, x, y, 5, symbol == ICON_SETTINGS ? 2 : 1, color);
+        ICON_CIRCLE(0, 0, 5, symbol == ICON_SETTINGS ? 2 : 1);
         for (int i = 0; i < 8; ++i) {
             float angle = i * 0.785398163f;
             float sx = cosf(angle), sy = sinf(angle);
-            line(frame, x + (int)(6 * sx), y + (int)(6 * sy), x + (int)(9 * sx), y + (int)(9 * sy), color);
+            line(frame, x + (int)(ICON_SIZE(6) * sx), y + (int)(ICON_SIZE(6) * sy),
+                 x + (int)(ICON_SIZE(9) * sx), y + (int)(ICON_SIZE(9) * sy), color);
         }
         break;
     case ICON_CLOCK:
-        circle(frame, x, y + 1, 7, 1, color);
-        line(frame, x, y - 3, x, y + 1, color);
-        line(frame, x, y + 1, x + 3, y + 2, color);
-        line(frame, x - 7, y - 6, x - 4, y - 9, color);
-        line(frame, x + 7, y - 6, x + 4, y - 9, color);
+        ICON_CIRCLE(0, 1, 7, 1);
+        ICON_LINE(0, -3, 0, 1);
+        ICON_LINE(0, 1, 3, 2);
+        ICON_LINE(-7, -6, -4, -9);
+        ICON_LINE(7, -6, 4, -9);
         break;
     case ICON_AI:
-        line(frame, x, y - 8, x, y + 8, color);
-        line(frame, x - 8, y, x + 8, y, color);
-        line(frame, x - 5, y - 5, x + 5, y + 5, color);
-        line(frame, x - 5, y + 5, x + 5, y - 5, color);
-        circle(frame, x, y, 3, 3, color);
+        ICON_LINE(0, -8, 0, 8);
+        ICON_LINE(-8, 0, 8, 0);
+        ICON_LINE(-5, -5, 5, 5);
+        ICON_LINE(-5, 5, 5, -5);
+        ICON_CIRCLE(0, 0, 3, 3);
         break;
     case ICON_PHOTO: case ICON_WEB:
-        line(frame, x - 8, y - 6, x + 8, y - 6, color);
-        line(frame, x - 8, y + 6, x + 8, y + 6, color);
-        line(frame, x - 8, y - 6, x - 8, y + 6, color);
-        line(frame, x + 8, y - 6, x + 8, y + 6, color);
+        ICON_LINE(-8, -6, 8, -6);
+        ICON_LINE(-8, 6, 8, 6);
+        ICON_LINE(-8, -6, -8, 6);
+        ICON_LINE(8, -6, 8, 6);
         if (symbol == ICON_WEB) {
-            line(frame, x - 8, y - 2, x + 8, y - 2, color);
-            pixel(frame, x - 5, y - 4, color);
+            ICON_LINE(-8, -2, 8, -2);
+            pixel(frame, ICON_X(-5), ICON_Y(-4), color);
         } else {
-            line(frame, x - 6, y + 5, x - 1, y - 1, color);
-            line(frame, x - 1, y - 1, x + 3, y + 5, color);
-            circle(frame, x + 4, y - 2, 2, 2, color);
+            ICON_LINE(-6, 5, -1, -1);
+            ICON_LINE(-1, -1, 3, 5);
+            ICON_CIRCLE(4, -2, 2, 2);
         }
         break;
     case ICON_WIFI:
         for (int r = 3; r <= 9; r += 3) {
-            for (int j = -r * 2 / 3; j <= r * 2 / 3; ++j) {
-                pixel(frame, x + j, y + 6 - (int)sqrtf((float)(r * r - j * j)), color);
+            const int radius = ICON_SIZE(r);
+            for (int j = -radius * 2 / 3; j <= radius * 2 / 3; ++j) {
+                pixel(frame, x + j, ICON_Y(6) - (int)sqrtf((float)(radius * radius - j * j)), color);
             }
         }
-        circle(frame, x, y + 6, 1, 1, color);
+        ICON_CIRCLE(0, 6, 1, 1);
         break;
     case ICON_BELL:
-        line(frame, x - 7, y + 4, x + 7, y + 4, color);
-        line(frame, x - 7, y + 4, x - 4, y, color);
-        line(frame, x + 7, y + 4, x + 4, y, color);
-        line(frame, x - 4, y, x - 4, y - 4, color);
-        line(frame, x + 4, y, x + 4, y - 4, color);
-        line(frame, x - 4, y - 4, x, y - 8, color);
-        line(frame, x, y - 8, x + 4, y - 4, color);
-        circle(frame, x, y + 7, 1, 1, color);
+        ICON_LINE(-7, 4, 7, 4);
+        ICON_LINE(-7, 4, -4, 0);
+        ICON_LINE(7, 4, 4, 0);
+        ICON_LINE(-4, 0, -4, -4);
+        ICON_LINE(4, 0, 4, -4);
+        ICON_LINE(-4, -4, 0, -8);
+        ICON_LINE(0, -8, 4, -4);
+        ICON_CIRCLE(0, 7, 1, 1);
         break;
     case ICON_SPEECH:
-        rounded(frame, x - 8, y - 6, 17, 11, 3, color, color, color);
-        line(frame, x - 4, y + 4, x - 5, y + 8, color);
-        for (int i = -4; i <= 4; i += 4) pixel(frame, x + i, y - 1, EDGE);
+        rounded(frame, ICON_X(-8), ICON_Y(-6), ICON_SIZE(17), ICON_SIZE(11), ICON_SIZE(3), color, color, color);
+        ICON_LINE(-4, 4, -5, 8);
+        for (int i = -4; i <= 4; i += 4) pixel(frame, ICON_X(i), ICON_Y(-1), EDGE);
         break;
     case ICON_GRID:
         for (int row = -1; row <= 1; ++row) {
-            for (int col = -1; col <= 1; ++col) rectangle(frame, x + 5 * col - 2, y + 5 * row - 2, 4, 4, color);
+            for (int col = -1; col <= 1; ++col) {
+                rectangle(frame, ICON_X(5 * col - 2), ICON_Y(5 * row - 2), ICON_SIZE(4), ICON_SIZE(4), color);
+            }
         }
         break;
     case ICON_POWER:
         for (int deg = 40; deg <= 320; deg += 4) {
             float angle = deg * 0.0174532925f;
-            pixel(frame, x + (int)(7 * sinf(angle)), y - (int)(7 * cosf(angle)), color);
+            pixel(frame, x + (int)(ICON_SIZE(7) * sinf(angle)), y - (int)(ICON_SIZE(7) * cosf(angle)), color);
         }
-        line(frame, x, y - 9, x, y - 1, color);
+        ICON_LINE(0, -9, 0, -1);
         break;
     case ICON_RESTART:
-        circle(frame, x, y + 1, 7, 1, color);
-        line(frame, x + 7, y + 1, x + 7, y - 7, color);
-        line(frame, x + 7, y + 1, x + 2, y - 1, color);
+        ICON_CIRCLE(0, 1, 7, 1);
+        ICON_LINE(7, 1, 7, -7);
+        ICON_LINE(7, 1, 2, -1);
         break;
     case ICON_BACK:
-        line(frame, x - 7, y, x + 6, y, color);
-        line(frame, x - 7, y, x - 2, y - 5, color);
-        line(frame, x - 7, y, x - 2, y + 5, color);
-        line(frame, x + 6, y, x + 6, y + 5, color);
+        ICON_LINE(-7, 0, 6, 0);
+        ICON_LINE(-7, 0, -2, -5);
+        ICON_LINE(-7, 0, -2, 5);
+        ICON_LINE(6, 0, 6, 5);
         break;
     case ICON_NONE: break;
     }
+#undef ICON_CIRCLE
+#undef ICON_LINE
+#undef ICON_SIZE
+#undef ICON_Y
+#undef ICON_X
 }
 
 static void wifi_icon(uint16_t *frame, unsigned signal, int x, int y)
@@ -264,34 +334,54 @@ static void wifi_icon(uint16_t *frame, unsigned signal, int x, int y)
 
 static void volume_icon(uint16_t *frame, unsigned volume)
 {
-    rectangle(frame, 34, 272, 4, 6, TEXT);
-    for (int x = 0; x < 5; ++x) rectangle(frame, 37 + x, 272 - x / 2, 1, 6 + x, TEXT);
+    const int left = FOOTER_INSET, y = FOOTER_TEXT_Y + 6;
+    rectangle(frame, left, y, 4, 6, TEXT);
+    for (int offset = 0; offset < 5; ++offset) {
+        rectangle(frame, left + 3 + offset, y - offset / 2, 1, 6 + offset, TEXT);
+    }
     for (unsigned i = 1; i <= (volume * 3 + 99) / 100; ++i) {
-        int x = 42 + i * 3;
-        line(frame, x - 1, 275 - (int)i * 2, x, 274, TEXT);
-        line(frame, x, 274, x, 276, TEXT);
-        line(frame, x, 276, x - 1, 275 + (int)i * 2, TEXT);
+        int x = left + 8 + (int)i * 3;
+        line(frame, x - 1, y + 3 - (int)i * 2, x, y + 2, TEXT);
+        line(frame, x, y + 2, x, y + 4, TEXT);
+        line(frame, x, y + 4, x - 1, y + 3 + (int)i * 2, TEXT);
     }
     if (!volume) {
-        line(frame, 45, 272, 49, 277, MUTED);
-        line(frame, 45, 277, 49, 272, MUTED);
+        line(frame, left + 11, y, left + 15, y + 5, MUTED);
+        line(frame, left + 11, y + 5, left + 15, y, MUTED);
     }
+}
+
+static void battery_icon(uint16_t *frame, int battery)
+{
+    enum { X = 168, Y = 16, WIDTH = 38, HEIGHT = 20, INSET = 3, FULL_PERCENT = 95 };
+    const uint16_t fill = RGB(43, 101, 95);
+    rounded(frame, X, Y, WIDTH, HEIGHT, 4, EDGE, EDGE, OUTLINE);
+    rectangle(frame, X + WIDTH, Y + 7, 2, 6, TEXT);
+
+    char value[8] = "--";
+    if (battery >= 0) {
+        const int percent = smaller(100, battery);
+        const int inner_width = WIDTH - 2 * INSET;
+        const int filled = percent >= FULL_PERCENT ? inner_width : (percent * inner_width + 50) / 100;
+        if (filled > 0) {
+            rounded(frame, X + INSET, Y + INSET, filled, HEIGHT - 2 * INSET,
+                    smaller(2, filled / 2), fill, fill, fill);
+        }
+        snprintf(value, sizeof(value), "%d", percent);
+    }
+    center(frame, value, X + WIDTH / 2, Y + 2, 1, TEXT);
 }
 
 static void draw_frame(uint16_t *frame, const Ui *ui, const struct tm *clock, int battery)
 {
     center(frame, ui_title(ui->screen), 120, 17, 1, TEXT);
     wifi_icon(frame, ui->signal, 45, 32);
-    rounded(frame, 170, 19, 35, 14, 3, PANEL, PANEL, OUTLINE);
-    rectangle(frame, 205, 23, 2, 6, TEXT);
+    battery_icon(frame, battery);
     char value[12];
-    if (battery >= 0) snprintf(value, sizeof(value), "%d%%", battery);
-    else snprintf(value, sizeof(value), "--");
-    center(frame, value, 187, 17, 1, TEXT);
     volume_icon(frame, ui_volume(ui));
     if (clock) snprintf(value, sizeof(value), "%02d:%02d", clock->tm_hour, clock->tm_min);
     else snprintf(value, sizeof(value), "--:--");
-    center(frame, value, 120, 266, 1, TEXT);
+    center(frame, value, LCD_WIDTH / 2, FOOTER_TEXT_Y, 1, TEXT);
 }
 
 static void choice(uint16_t *frame, UiChoice item, int x, int y, int w, int h, bool focused, bool danger)
@@ -301,8 +391,11 @@ static void choice(uint16_t *frame, UiChoice item, int x, int y, int w, int h, b
             focused ? (danger ? CORAL : HONEY) : PANEL, border);
     uint16_t fg = focused ? INK : TEXT;
     if (item.icon != ICON_NONE && h >= 45) {
-        icon(frame, item.icon, x + w / 2, y + h / 2 - 19, focused ? BRICK : MUTED);
-        center(frame, item.label, x + w / 2, y + h / 2 + 1, 1, fg);
+        const int icon_size = smaller(34, 22 + (h - 45) / 5);
+        const int icon_y = y + larger(13, h / 2 - 11);
+        const int label_y = y + h / 2 + smaller(10, larger(4, icon_size - 18));
+        icon(frame, item.icon, x + w / 2, icon_y, icon_size, focused ? BRICK : MUTED);
+        center(frame, item.label, x + w / 2, label_y, 1, fg);
     } else if (item.value) {
         text_at(frame, item.label, x + 9, y + (h - FONT_HEIGHT) / 2, 1, fg);
         text_at(frame, item.value, x + w - measure(item.value, 1) - 9, y + (h - FONT_HEIGHT) / 2, 1,
@@ -351,7 +444,7 @@ static void menu(uint16_t *frame, const Ui *ui)
     if (count > per_page) {
         char label[24];
         snprintf(label, sizeof(label), "%d/%d", page + 1, (count + per_page - 1) / per_page);
-        center(frame, label, 191, 266, 1, MUTED);
+        center(frame, label, LCD_WIDTH - FOOTER_INSET - 14, FOOTER_TEXT_Y, 1, MUTED);
     }
 }
 
@@ -359,6 +452,19 @@ static void level_meter(uint16_t *frame, int y, unsigned level)
 {
     rounded(frame, 42, y, 156, 10, 5, EDGE, EDGE, OUTLINE);
     rectangle(frame, 45, y + 3, 150 * (int)level / 100, 4, HONEY);
+}
+
+static void volume_overlay(uint16_t *frame, const Ui *ui)
+{
+    const unsigned volume = ui_volume(ui);
+    char value[12];
+    snprintf(value, sizeof(value), "%u%%", volume);
+    rounded(frame, 24, 62, 192, 137, 13, PANEL, EDGE, GOLD);
+    center(frame, "音量", 120, 72, 1, CREAM);
+    center(frame, value, 120, 96, 2, GOLD);
+    level_meter(frame, 141, volume);
+    center(frame, "中键减 · 下键加", 120, 165, 1, TEXT);
+    center(frame, "上键确认返回", 120, 230, 1, GOLD);
 }
 
 static void radio_summary(uint16_t *frame, const Ui *ui)
@@ -369,15 +475,8 @@ static void radio_summary(uint16_t *frame, const Ui *ui)
     if (ui->radio == RADIO_STOPPED) snprintf(summary, sizeof(summary), "%s", label[ui->radio]);
     else snprintf(summary, sizeof(summary), "%s · %s", ui_stations[ui->radio_station], label[ui->radio]);
     center(frame, summary, 120, 209, 1, color[ui->radio]);
-    if (ui->radio_volume) {
-        char value[12];
-        snprintf(value, sizeof(value), "%u%%", ui_volume(ui));
-        rounded(frame, 24, 62, 192, 137, 13, PANEL, EDGE, GOLD);
-        center(frame, "音量", 120, 72, 1, CREAM);
-        center(frame, value, 120, 96, 2, GOLD);
-        level_meter(frame, 141, ui_volume(ui));
-        center(frame, "中键减 · 下键加", 120, 165, 1, TEXT);
-        center(frame, "上键确认返回", 120, 230, 1, GOLD);
+    if (ui->volume_overlay) {
+        volume_overlay(frame, ui);
         return;
     }
     const char *action = "上键播放";
@@ -392,7 +491,7 @@ static void options(uint16_t *frame, const Ui *ui)
     int top = BOX_Y + 38;
     if (ui->screen == UI_CHIME) {
         center(frame, "江汉关：整点奏乐后敲点", 120, 47, 1, GOLD);
-        center(frame, "13:00 与夜间静默", 120, 67, 1, MUTED);
+        center(frame, "08:00-12:00 / 14:00-21:00", 120, 67, 1, MUTED);
         top = 93;
     }
     if (ui->screen == UI_ALARMS || ui->screen == UI_PROMPTS) center(frame, "示例 · 设置服务待接入", 120, 54, 1, MUTED);
@@ -450,21 +549,59 @@ static void clock_hand(uint16_t *frame, int cy, int size, float angle, uint16_t 
     line(frame, 120, cy, 120 + (int)(size * sinf(radians)), cy - (int)(size * cosf(radians)), color);
 }
 
+static void clock_digit(uint16_t *frame, char digit, int x, int y)
+{
+    static const unsigned segments[] = {0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};
+    static const struct { int x, y, w, h; } bars[] = {
+        {7, 0, 29, 8}, {35, 8, 8, 27}, {35, 40, 8, 27}, {7, 67, 29, 8},
+        {0, 40, 8, 27}, {0, 8, 8, 27}, {7, 33, 29, 8},
+    };
+    const unsigned mask = digit == '-' ? 0x40 : segments[digit - '0'];
+    for (unsigned i = 0; i < sizeof(bars) / sizeof(bars[0]); ++i) {
+        if (mask & (1u << i)) {
+            rounded(frame, x + bars[i].x, y + bars[i].y, bars[i].w, bars[i].h, 4, CREAM, CREAM, CREAM);
+        }
+    }
+}
+
+static void digital_clock(uint16_t *frame, const Ui *ui, const struct tm *clock)
+{
+    char time_text[6] = "--:--";
+    if (clock) {
+        const int hour = ui->prefs.hours12 ? (clock->tm_hour + 11) % 12 + 1 : clock->tm_hour;
+        time_text[0] = (char)('0' + hour / 10);
+        time_text[1] = (char)('0' + hour % 10);
+        time_text[3] = (char)('0' + clock->tm_min / 10);
+        time_text[4] = (char)('0' + clock->tm_min % 10);
+        const char *period = ui->prefs.hours12 ? (clock->tm_hour < 12 ? "AM" : "PM") : "";
+        if (ui->prefs.seconds) {
+            char detail[20];
+            snprintf(detail, sizeof(detail), "%s%s%02d", period, *period ? " · " : "", clock->tm_sec);
+            center(frame, detail, 120, 176, 1, GOLD);
+        } else if (*period) {
+            center(frame, period, 120, 176, 1, GOLD);
+        }
+    }
+    clock_digit(frame, time_text[0], 17, 87);
+    clock_digit(frame, time_text[1], 66, 87);
+    circle(frame, 120, 114, 4, 4, GOLD);
+    circle(frame, 120, 137, 4, 4, GOLD);
+    clock_digit(frame, time_text[3], 131, 87);
+    clock_digit(frame, time_text[4], 180, 87);
+}
+
 static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock)
 {
     static const char *const weekdays[] = {"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"};
-    char time_text[32] = "--:--", date_text[48] = "等待网络授时";
+    char date_text[48] = "等待网络授时";
     if (clock) {
-        const int hour = ui->prefs.hours12 ? (clock->tm_hour + 11) % 12 + 1 : clock->tm_hour;
-        snprintf(time_text, sizeof(time_text), "%02d:%02d", hour, clock->tm_min);
-        if (ui->prefs.seconds) snprintf(time_text + strlen(time_text), 4, ":%02d", clock->tm_sec);
         snprintf(date_text, sizeof(date_text), "%d年%d月%d日 %s", clock->tm_year + 1900,
                  clock->tm_mon + 1, clock->tm_mday, weekdays[clock->tm_wday]);
     }
-    if (ui->prefs.alarms) icon(frame, ICON_CLOCK, 91, 15, GOLD);
-    if (ui->prefs.chime) icon(frame, ICON_BELL, 120, 15, GOLD);
-    if (ui->prefs.prompts) icon(frame, ICON_SPEECH, 149, 15, GOLD);
-    int date_y = ui->prefs.analog ? 226 : 159;
+    if (ui->prefs.alarms) icon(frame, ICON_CLOCK, 91, 24, 18, GOLD);
+    if (ui->prefs.chime) icon(frame, ICON_BELL, 120, 24, 18, GOLD);
+    if (ui->prefs.prompts) icon(frame, ICON_SPEECH, 149, 24, 18, GOLD);
+    const int date_y = ui->prefs.analog ? 226 : 202;
     if (ui->prefs.analog) {
         const int cy = 128;
         circle(frame, 120, cy, 83, 2, OUTLINE);
@@ -482,8 +619,7 @@ static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock)
             circle(frame, 120, cy, 3, 3, CREAM);
         }
     } else {
-        center(frame, time_text, 120, 108, 2, CREAM);
-        if (clock && ui->prefs.hours12) center(frame, clock->tm_hour < 12 ? "AM" : "PM", 120, 140, 1, GOLD);
+        digital_clock(frame, ui, clock);
     }
     center(frame, date_text, 120, date_y, 1, MUTED);
     if (clock && ui->prefs.alarms) center(frame, clock->tm_hour * 60 + clock->tm_min >= 450 ? "闹钟 明天 07:30" : "闹钟 07:30", 120, date_y + 18, 1, GOLD);
@@ -508,6 +644,115 @@ static void photo(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
     if (ui->screen == UI_GALLERY) center(frame, ui->picking_photo ? "上键选定" : "上键返回", 120, 234, 1, GOLD);
 }
 
+static int eye_pulse(uint64_t age, unsigned start, unsigned duration, int distance)
+{
+    if (age < start || age - start >= duration) return 0;
+    const float wave = sinf(3.14159265f * (float)(age - start) / (float)duration);
+    return (int)roundf(distance * wave * wave);
+}
+
+static uint16_t background_color(int y)
+{
+    const unsigned light = (unsigned)larger(0, 16 - abs(y - 103) / 10);
+    return mix(EDGE, GLOW, light);
+}
+
+static void robot_eyes(uint16_t *frame, const Ui *ui)
+{
+    static const struct {
+        int height[2];
+        uint16_t color;
+    } expression[] = {
+        [AI_IDLE] = {{36, 36}, GOLD},
+        [AI_CONNECTING] = {{30, 30}, MUTED},
+        [AI_BINDING] = {{36, 36}, GOLD},
+        [AI_LISTEN] = {{42, 42}, MINT},
+        [AI_THINK] = {{32, 38}, RGB(167, 204, 238)},
+        [AI_REPLY] = {{30, 30}, HONEY},
+        [AI_OFFLINE] = {{10, 10}, OUTLINE},
+        [AI_ERROR] = {{26, 26}, CORAL},
+    };
+
+    const UiDialogue dialogue = ui->dialogue;
+    const uint64_t age = ui->now - ui->dialogue_at;
+    const uint16_t color = expression[dialogue].color;
+    const uint16_t top = mix(color, CREAM, 5);
+    const uint16_t bottom = mix(color, EDGE, 3);
+    for (int eye = 0; eye < 2; ++eye) {
+        int center_x = 76 + eye * 88;
+        int center_y = 96;
+        int height = expression[dialogue].height[eye];
+        const int width = 66;
+        switch (dialogue) {
+        case AI_IDLE:
+            if (ui->eye_idle_at && ui->now >= ui->eye_idle_at) {
+                const uint64_t idle_age = ui->now - ui->eye_idle_at;
+                if (ui->eye_gesture == UI_EYE_BLINK) height += eye_pulse(idle_age, 220, 300, -30);
+                else if (ui->eye_gesture == UI_EYE_DROWSY) {
+                    height += eye_pulse(idle_age, 100, 960, -17);
+                    center_y += eye_pulse(idle_age, 100, 960, 4);
+                } else {
+                    const int direction = ui->eye_gesture == UI_EYE_LEFT ? -1 : 1;
+                    center_x += eye_pulse(idle_age, 0, UI_EYE_IDLE_MS, direction * 11);
+                    height += eye_pulse(idle_age, 0, UI_EYE_IDLE_MS, (eye == (direction > 0)) ? 3 : -5);
+                }
+            }
+            break;
+        case AI_CONNECTING:
+            height += eye_pulse(age, 0, UI_EYE_WAKE_MS, 19);
+            center_y += eye_pulse(age, 0, UI_EYE_WAKE_MS, -6);
+            break;
+        case AI_LISTEN:
+            height += eye_pulse(age % 2300, 0, 2300, 4);
+            center_y += eye_pulse(age, 0, 620, -6);
+            break;
+        case AI_THINK:
+            center_y = 100 - eye * 8 + eye_pulse(age % 2400, 0, 2400, -4);
+            center_x += eye_pulse(age % 2400, 0, 2400, 7);
+            break;
+        case AI_REPLY:
+            height += eye_pulse(age, 0, UI_EYE_REPLY_MS, -3);
+            break;
+        default: break;
+        }
+        rounded(frame, center_x - width / 2, center_y - height / 2, width, height,
+                smaller(14, height / 2), top, bottom, color);
+    }
+}
+
+void ui_render_eyes(uint16_t *frame, const Ui *ui)
+{
+    rectangle(frame, 0, UI_EYES_TOP, LCD_WIDTH, UI_EYES_BOTTOM - UI_EYES_TOP, AI_BACKGROUND);
+    robot_eyes(frame, ui);
+}
+
+static void dialogue_status(uint16_t *frame, const char *status)
+{
+    enum { STATUS_HEIGHT = 16 };
+    int x = LCD_WIDTH - FOOTER_INSET;
+    for (const char *text = status; *text;) {
+        const Glyph *glyph = find_glyph(next_code(&text));
+        x -= (glyph->width * STATUS_HEIGHT + FONT_HEIGHT - 1) / FONT_HEIGHT;
+    }
+    while (*status) {
+        const Glyph *glyph = find_glyph(next_code(&status));
+        const int width = (glyph->width * STATUS_HEIGHT + FONT_HEIGHT - 1) / FONT_HEIGHT;
+        for (int row = 0; row < STATUS_HEIGHT; ++row) {
+            const unsigned top = glyph_rows[glyph->offset + (4 * row + 1) * FONT_HEIGHT / (4 * STATUS_HEIGHT)];
+            const unsigned bottom = glyph_rows[glyph->offset + (4 * row + 3) * FONT_HEIGHT / (4 * STATUS_HEIGHT)];
+            for (int col = 0; col < width; ++col) {
+                const int left = (4 * col + 1) * glyph->width / (4 * width);
+                const int right = (4 * col + 3) * glyph->width / (4 * width);
+                const unsigned coverage = ((top >> left) & 1) + ((top >> right) & 1) +
+                                          ((bottom >> left) & 1) + ((bottom >> right) & 1);
+                uint16_t *dst = &frame[(FOOTER_TEXT_Y + row) * LCD_WIDTH + x + col];
+                *dst = mix(*dst, TEXT, (unsigned)smaller(16, 6 * (int)coverage));
+            }
+        }
+        x += width;
+    }
+}
+
 static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
 {
     switch (ui->screen) {
@@ -516,15 +761,35 @@ static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
         center(frame, "上键返回", 120, 231, 1, TEXT);
         break;
     case UI_AI: {
-        const char *const words[] = {"待命", "聆听", "思考", "回复"};
-        const char *const captions[] = {"", "我在听", "正在思考", "你好，我是小智。"};
-        circle(frame, 120, 124, 32, 32, HONEY);
-        circle(frame, 110, 121, 3, 3, INK);
-        circle(frame, 130, 121, 3, 3, INK);
-        if (ui->dialogue == AI_REPLY) line(frame, 114, 135, 126, 135, INK);
-        center(frame, words[ui->dialogue], 120, 167, 1, GOLD);
-        center(frame, captions[ui->dialogue], 120, 187, 1, TEXT);
-        center(frame, "上键对话 · 下键返回", 120, 232, 1, MUTED);
+        const char *const words[] = {
+            [AI_IDLE] = "待命", [AI_CONNECTING] = "连接中", [AI_BINDING] = "等待绑定",
+            [AI_LISTEN] = "聆听", [AI_THINK] = "思考", [AI_REPLY] = "回复",
+            [AI_OFFLINE] = "网络离线", [AI_ERROR] = "对话失败",
+        };
+        dialogue_status(frame, words[ui->dialogue]);
+        if (ui->volume_overlay) {
+            volume_overlay(frame, ui);
+            break;
+        }
+        const bool has_captions = ui->captions.user[0] || ui->captions.assistant[0];
+        robot_eyes(frame, ui);
+        if (ui->dialogue == AI_BINDING) {
+            center(frame, "xiaozhi.me", 120, 151, 1, TEXT);
+            center(frame, ui->voice_code, 120, 174, 1, GOLD);
+        } else if (ui->dialogue == AI_OFFLINE) {
+            center(frame, "请先连接 Wi-Fi", 120, 151, 1, TEXT);
+        } else if (has_captions) {
+            const int user_height = caption(frame, data->caption_font, "你", ui->captions.user, 138, MINT,
+                                            (ui->now - ui->user_caption_at) / UI_VOICE_PAGE_MS);
+            const int reply_y = 138 + (user_height ? user_height + 6 : 0);
+            caption(frame, data->caption_font, "小智", ui->captions.assistant, reply_y, GOLD,
+                    (ui->now - ui->assistant_caption_at) / UI_VOICE_PAGE_MS);
+        }
+        const char *keys = ui->dialogue == AI_LISTEN ? "上键结束说话 · 下键返回" :
+                           ui->voice_active ? "上键取消 · 下键返回" :
+                           ui->dialogue == AI_ERROR ? "上键重试 · 下键返回" : "上键对话 · 下键返回";
+        center(frame, keys, 120, 223, 1, MUTED);
+        center(frame, "长按音量", 120, 241, 1, MUTED);
         break;
     }
     case UI_WIFI: case UI_WEB: access_page(frame, ui, data); break;
@@ -567,10 +832,13 @@ void ui_render(uint16_t *frame, const Ui *ui, time_t utc, const UiDisplayData *d
 #endif
     }
     bool clock_screen = ui->screen == UI_CLOCK || ui->screen == UI_STANDBY_CLOCK;
-    for (int y = 0; y < LCD_HEIGHT; ++y) {
-        unsigned light = (unsigned)larger(0, 16 - abs(y - 103) / 10);
-        rectangle(frame, 0, y, LCD_WIDTH, 1, ui->screen == UI_OFF || ui->screen == UI_STANDBY_PHOTO
-                   ? 0 : clock_screen ? EDGE : mix(EDGE, GLOW, light));
+    if (ui->screen == UI_AI) {
+        rectangle(frame, 0, 0, LCD_WIDTH, LCD_HEIGHT, AI_BACKGROUND);
+    } else {
+        for (int y = 0; y < LCD_HEIGHT; ++y) {
+            rectangle(frame, 0, y, LCD_WIDTH, 1, ui->screen == UI_OFF || ui->screen == UI_STANDBY_PHOTO
+                       ? 0 : clock_screen ? EDGE : background_color(y));
+        }
     }
     if (ui->screen == UI_OFF) return;
     if (ui->screen == UI_SPLASH) {

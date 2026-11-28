@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -58,8 +59,26 @@ bool ui_prefs_valid(const UiPrefs *p)
            p->chime < ARRAY_COUNT(chime_labels) && p->alarms <= 1 && p->prompts <= 1;
 }
 
+static void schedule_idle_eyes(Ui *ui)
+{
+    uint32_t sample = (uint32_t)ui->now ^ ui->random;
+    sample = (sample ^ (sample >> 16)) * UINT32_C(0x7feb352d);
+    sample ^= sample >> 15;
+    ui->eye_idle_at = ui->now + 1800 + (sample >> 8) % 2800;
+    ui->eye_gesture = (UiEyeGesture)(sample % UI_EYE_GESTURE_COUNT);
+}
+
+static void set_dialogue(Ui *ui, UiDialogue state)
+{
+    if (ui->dialogue == state) return;
+    ui->dialogue = state;
+    ui->dialogue_at = ui->now;
+    if (state == AI_IDLE && ui->screen == UI_AI) schedule_idle_eyes(ui);
+}
+
 static void show(Ui *ui, UiScreen screen, unsigned focus)
 {
+    if (screen == UI_AI && ui->screen != UI_AI && ui->dialogue == AI_IDLE) schedule_idle_eyes(ui);
     ui->screen = screen;
     ui->focus = focus;
     ui->idle_since = ui->now;
@@ -140,7 +159,7 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
         break;
     case UI_CHIME:
         if (index == 0) return (UiChoice){.label = "报时方式", .value = chime_labels[p->chime]};
-        if (index == 1) return (UiChoice){.label = "试听报时", .value = "待接入"};
+        if (index == 1) return (UiChoice){.label = "试听报时", .value = p->chime ? NULL : "关闭"};
         break;
     case UI_ALARMS: case UI_PROMPTS:
         if (index == 0) return (UiChoice){.label = "总开关", .value = enabled(ui->screen == UI_ALARMS ? p->alarms : p->prompts)};
@@ -174,14 +193,26 @@ unsigned ui_backlight(const Ui *ui)
 
 unsigned ui_volume(const Ui *ui)
 {
-    return ui->screen == UI_VOLUME || ui->radio_volume ? ui->level : ui->prefs.volume;
+    return ui->screen == UI_VOLUME || ui->volume_overlay ? ui->level : ui->prefs.volume;
 }
 
-bool ui_radio_volume_available(const Ui *ui)
+bool ui_quick_volume_available(const Ui *ui)
 {
-    return ui->screen == UI_RADIO ||
+    return ui->screen == UI_RADIO || ui->screen == UI_AI ||
            ((ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) &&
             ui->return_screen == UI_RADIO && ui->radio != RADIO_STOPPED);
+}
+
+bool ui_eyes_animated(const Ui *ui)
+{
+    if (ui->screen != UI_AI || ui->volume_overlay) return false;
+    switch (ui->dialogue) {
+    case AI_IDLE: return ui->eye_idle_at != 0 && ui->now >= ui->eye_idle_at;
+    case AI_CONNECTING: return ui->now - ui->dialogue_at <= UI_EYE_WAKE_MS;
+    case AI_REPLY: return ui->now - ui->dialogue_at < UI_EYE_REPLY_MS;
+    case AI_LISTEN: case AI_THINK: return true;
+    default: return false;
+    }
 }
 
 static unsigned wrapped(unsigned index, unsigned count, int direction)
@@ -245,6 +276,34 @@ void ui_set_signal(Ui *ui, unsigned signal)
     ui->signal = (uint8_t)signal;
     if (ui->radio != RADIO_STOPPED && (!signal || ui->radio == RADIO_OFFLINE)) start_radio(ui);
     ++ui->draw_revision;
+}
+
+void ui_voice_feedback(Ui *ui, uint32_t session, UiDialogue state, const char *code)
+{
+    if (ui->screen != UI_AI || !ui->voice_active || session != ui->voice_session) return;
+    if (ui->dialogue == state && strcmp(ui->voice_code, code) == 0) return;
+    set_dialogue(ui, state);
+    snprintf(ui->voice_code, sizeof(ui->voice_code), "%s", code);
+    if (state == AI_IDLE || state == AI_ERROR || state == AI_OFFLINE) {
+        ui->voice_active = false;
+        ui->idle_since = ui->now;
+    }
+    ++ui->draw_revision;
+}
+
+void ui_voice_captions(Ui *ui, uint32_t session, const UiVoiceCaptions *captions)
+{
+    if (ui->screen != UI_AI || !ui->voice_active || session != ui->voice_session) return;
+    if (strcmp(ui->captions.user, captions->user) != 0) {
+        memcpy(ui->captions.user, captions->user, sizeof(ui->captions.user));
+        ui->user_caption_at = ui->now;
+        ++ui->draw_revision;
+    }
+    if (strcmp(ui->captions.assistant, captions->assistant) != 0) {
+        memcpy(ui->captions.assistant, captions->assistant, sizeof(ui->captions.assistant));
+        ui->assistant_caption_at = ui->now;
+        ++ui->draw_revision;
+    }
 }
 
 static void activate_menu(Ui *ui)
@@ -321,7 +380,10 @@ static void change_settings(Ui *ui)
         }
         break;
     case UI_CHIME:
-        if (ui->focus == 1) return;
+        if (ui->focus == 1) {
+            ui->chime_preview = p->chime != UI_CHIME_OFF;
+            return;
+        }
         p->chime = (p->chime + 1) % ARRAY_COUNT(chime_labels);
         break;
     case UI_ALARMS: case UI_PROMPTS:
@@ -349,31 +411,33 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     ui->idle_since = now;
     if (ui->power != UI_NO_POWER_CHANGE || ui->screen == UI_SPLASH) return;
     if (key == UI_CONFIRM_HOLD) {
-        if (ui_radio_volume_available(ui)) {
-            if (ui->screen != UI_RADIO) show(ui, UI_RADIO, ui->return_focus);
-            if (!ui->radio_volume) {
+        if (ui_quick_volume_available(ui)) {
+            if (ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) {
+                show(ui, UI_RADIO, ui->return_focus);
+            }
+            if (!ui->volume_overlay) {
                 ui->level = ui->prefs.volume;
-                ui->radio_volume = true;
+                ui->volume_overlay = true;
                 ++ui->draw_revision;
             }
         }
         return;
     }
     const int direction = key == UI_PREVIOUS ? -1 : 1;
-    switch (ui->screen) {
-    case UI_CLOCK: case UI_STANDBY_CLOCK: case UI_STANDBY_PHOTO:
-        show(ui, ui->return_screen, ui->return_focus);
-        return;
-    case UI_RADIO:
-        if (!ui->radio_volume) break;
+    if (ui->volume_overlay && (ui->screen == UI_RADIO || ui->screen == UI_AI)) {
         if (key == UI_CONFIRM) {
             if (ui->prefs.volume != ui->level) {
                 ui->prefs.volume = ui->level;
                 ++ui->prefs_revision;
             }
-            ui->radio_volume = false;
+            ui->volume_overlay = false;
         } else adjust(&ui->level, direction, 0);
         ++ui->draw_revision;
+        return;
+    }
+    switch (ui->screen) {
+    case UI_CLOCK: case UI_STANDBY_CLOCK: case UI_STANDBY_PHOTO:
+        show(ui, ui->return_screen, ui->return_focus);
         return;
     case UI_BRIGHTNESS: case UI_VOLUME: case UI_ALBUM_BRIGHTNESS:
         if (key == UI_CONFIRM) {
@@ -401,11 +465,29 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
         return;
     case UI_AI:
         if (key == UI_NEXT) {
-            ui->dialogue = AI_IDLE;
+            if (ui->voice_active) ui->voice_action = UI_VOICE_CANCEL;
+            ui->voice_active = false;
+            set_dialogue(ui, AI_IDLE);
+            ui->voice_code[0] = 0;
+            ui->captions.user[0] = ui->captions.assistant[0] = 0;
             show(ui, UI_HOME, 4);
         } else if (key == UI_CONFIRM) {
-            ui->dialogue = ui->dialogue == AI_IDLE ? AI_LISTEN : AI_IDLE;
-            ui->deadline = now + 2400;
+            if (ui->voice_active && ui->dialogue == AI_LISTEN) {
+                ui->voice_action = UI_VOICE_FINISH;
+            } else if (ui->voice_active) {
+                ui->voice_action = UI_VOICE_CANCEL;
+                ui->voice_active = false;
+                set_dialogue(ui, AI_IDLE);
+            } else if (ui->signal) {
+                if (++ui->voice_session == 0) ++ui->voice_session;
+                ui->voice_action = UI_VOICE_START;
+                ui->voice_active = true;
+                set_dialogue(ui, AI_CONNECTING);
+                ui->captions.user[0] = ui->captions.assistant[0] = 0;
+            } else {
+                set_dialogue(ui, AI_OFFLINE);
+            }
+            ui->voice_code[0] = 0;
             ++ui->draw_revision;
         }
         return;
@@ -445,18 +527,33 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     else change_settings(ui);
 }
 
+static bool caption_page_changed(const char *text, uint64_t since, uint64_t before, uint64_t now)
+{
+    const uint64_t page = (now - since) / UI_VOICE_PAGE_MS;
+    // Every full two-line page fits at least twenty characters.
+    return page != (before - since) / UI_VOICE_PAGE_MS && page * 20 < strlen(text);
+}
+
 void ui_tick(Ui *ui, uint64_t now)
 {
+    if (ui->screen == UI_AI &&
+        (caption_page_changed(ui->captions.user, ui->user_caption_at, ui->now, now) ||
+         caption_page_changed(ui->captions.assistant, ui->assistant_caption_at, ui->now, now))) {
+        ++ui->draw_revision;
+    }
+    const uint64_t previous = ui->now;
     ui->now = now;
+    if (ui->screen == UI_AI && ui->dialogue == AI_IDLE && ui->eye_idle_at &&
+        now >= ui->eye_idle_at && now - ui->eye_idle_at >= UI_EYE_IDLE_MS) {
+        schedule_idle_eyes(ui);
+        ++ui->draw_revision;
+    } else if (ui->screen == UI_AI && ui->dialogue == AI_CONNECTING &&
+               previous - ui->dialogue_at <= UI_EYE_WAKE_MS && now - ui->dialogue_at > UI_EYE_WAKE_MS) {
+        ++ui->draw_revision;
+    }
     if (ui->screen == UI_SPLASH && now >= ui->deadline) show(ui, UI_HOME, 0);
     if (ui->carousel_step && now - ui->carousel_started >= UI_CAROUSEL_MS) {
         ui->carousel_step = 0;
-        ++ui->draw_revision;
-    }
-    if (ui->screen == UI_AI && ui->dialogue != AI_IDLE && now >= ui->deadline) {
-        static const uint8_t next[] = {AI_IDLE, AI_THINK, AI_REPLY, AI_LISTEN};
-        ui->dialogue = next[ui->dialogue];
-        ui->deadline = now + (ui->dialogue == AI_THINK ? 1500 : 2400);
         ++ui->draw_revision;
     }
     if (ui->screen == UI_WEB && now >= ui->web_expires) web_code(ui);
@@ -468,7 +565,8 @@ void ui_tick(Ui *ui, uint64_t now)
     const uint64_t idle = (uint64_t)standby_seconds[ui->prefs.standby_delay] * 1000;
     if (idle && now - ui->idle_since >= idle && ui->screen != UI_OFF && ui->screen != UI_SPLASH &&
         ui->screen != UI_CLOCK && ui->screen != UI_STANDBY_CLOCK && ui->screen != UI_STANDBY_PHOTO &&
-        ui->screen != UI_WEB && ui->screen != UI_WIFI && !(ui->screen == UI_AI && ui->dialogue != AI_IDLE)) {
+        ui->screen != UI_WEB && ui->screen != UI_WIFI && !ui->voice_active) {
+        if (ui->screen == UI_AI) ui->volume_overlay = false;
         enter_display(ui, ui->prefs.standby_photo ? UI_STANDBY_PHOTO : UI_STANDBY_CLOCK);
     }
 }

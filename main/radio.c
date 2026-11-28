@@ -5,16 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "driver/i2c_master.h"
-#include "driver/i2s_std.h"
+#include "audio.h"
 #include "esp_aac_dec.h"
 #include "esp_audio_simple_dec.h"
 #include "esp_audio_simple_dec_default.h"
-#include "esp_check.h"
-#include "esp_codec_dev.h"
-#include "esp_codec_dev_defaults.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -72,44 +69,6 @@ UiRadio radio_feedback(uint32_t epoch)
     const uint32_t state_mask = (1u << STATUS_BITS) - 1;
     return (feedback >> STATUS_BITS) == (epoch & (UINT32_MAX >> EPOCH_SHIFT))
            ? (UiRadio)(feedback & state_mask) : RADIO_CONNECTING;
-}
-
-static esp_err_t create_speaker(esp_codec_dev_handle_t *speaker)
-{
-    i2c_master_bus_handle_t bus;
-    const i2c_master_bus_config_t i2c = {
-        .i2c_port = I2C_NUM_0, .sda_io_num = 1, .scl_io_num = 2,
-        .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
-    ESP_RETURN_ON_ERROR(i2c_new_master_bus(&i2c, &bus), TAG, "ES8311 I2C");
-    i2s_chan_handle_t tx;
-    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    channel.auto_clear = true;
-    ESP_RETURN_ON_ERROR(i2s_new_channel(&channel, &tx, NULL), TAG, "speaker I2S");
-    const i2s_std_config_t standard = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(48000),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
-        .gpio_cfg = {.mclk = 38, .bclk = 14, .ws = 13, .dout = 12, .din = I2S_GPIO_UNUSED},
-    };
-    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(tx, &standard), TAG, "speaker I2S format");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(tx), TAG, "speaker I2S enable");
-
-    audio_codec_i2c_cfg_t control = {.port = I2C_NUM_0, .addr = ES8311_CODEC_DEFAULT_ADDR, .bus_handle = bus};
-    audio_codec_i2s_cfg_t data = {.port = I2S_NUM_0, .tx_handle = tx};
-    es8311_codec_cfg_t codec = {
-        .ctrl_if = audio_codec_new_i2c_ctrl(&control), .gpio_if = audio_codec_new_gpio(),
-        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC, .pa_pin = 42, .use_mclk = true,
-        .hw_gain = {.pa_voltage = 5.0, .codec_dac_voltage = 3.3},
-    };
-    ESP_RETURN_ON_FALSE(codec.ctrl_if && codec.gpio_if, ESP_ERR_NO_MEM, TAG, "codec control");
-    esp_codec_dev_cfg_t output = {
-        .dev_type = ESP_CODEC_DEV_TYPE_OUT, .codec_if = es8311_codec_new(&codec),
-        .data_if = audio_codec_new_i2s_data(&data),
-    };
-    ESP_RETURN_ON_FALSE(output.codec_if && output.data_if, ESP_ERR_NO_MEM, TAG, "codec output");
-    *speaker = esp_codec_dev_new(&output);
-    return *speaker ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 static int fetch(const char *url, uint8_t *buffer, int capacity, uint32_t request)
@@ -208,18 +167,7 @@ static void fetch_live(void *arg)
     }
 }
 
-static bool apply_volume(esp_codec_dev_handle_t speaker, unsigned *volume)
-{
-    const unsigned target = atomic_load(&level);
-    if (target == *volume) return true;
-    if (esp_codec_dev_set_out_vol(speaker, target) != ESP_CODEC_DEV_OK ||
-        esp_codec_dev_set_out_mute(speaker, target == 0) != ESP_CODEC_DEV_OK) return false;
-    *volume = target;
-    ESP_LOGI(TAG, "ES8311 output volume %u%%", target);
-    return true;
-}
-
-static size_t play_segment(Segment segment, esp_codec_dev_handle_t speaker, unsigned *volume)
+static size_t play_segment(Segment segment)
 {
     esp_audio_simple_dec_cfg_t config = {.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_TS};
     esp_audio_simple_dec_handle_t decoder;
@@ -237,17 +185,18 @@ static size_t play_segment(Segment segment, esp_codec_dev_handle_t speaker, unsi
             if (!played) {
                 esp_audio_simple_dec_info_t info;
                 if (esp_audio_simple_dec_get_info(decoder, &info) != ESP_AUDIO_ERR_OK ||
-                    info.sample_rate != 48000 || info.channel != 2 || info.bits_per_sample != 16) {
+                    info.sample_rate != BOARD_AUDIO_RADIO_HZ || info.channel != 2 || info.bits_per_sample != 16) {
                     ESP_LOGW(TAG, "Unexpected live PCM format");
                     break;
                 }
             }
-            if (!active(segment.request) || !apply_volume(speaker, volume) ||
-                esp_codec_dev_write(speaker, out.buffer, out.decoded_size) != ESP_CODEC_DEV_OK) break;
+            const unsigned volume = atomic_load(&level);
+            if (!active(segment.request) ||
+                board_audio_write(BOARD_AUDIO_RADIO, out.buffer, out.decoded_size, volume) != ESP_OK) break;
             if (!played) {
                 publish(segment.request, RADIO_ONLINE);
                 ESP_LOGI(TAG, "%s TS #%lu started, 48 kHz stereo, volume %u%%",
-                         ui_stations[station_of(segment.request)], segment.sequence, *volume);
+                         ui_stations[station_of(segment.request)], segment.sequence, volume);
             }
             played += out.decoded_size;
         }
@@ -260,10 +209,8 @@ static size_t play_segment(Segment segment, esp_codec_dev_handle_t speaker, unsi
 
 static void output_live(void *arg)
 {
-    esp_codec_dev_handle_t speaker = NULL;
     bool hardware_failed = false, opened = false, heard = false;
     uint32_t session = 0;
-    unsigned volume = 101;
     int64_t last_pcm = 0;
     for (;;) {
         Segment segment;
@@ -271,13 +218,11 @@ static void output_live(void *arg)
         uint32_t request = atomic_load(&requested);
         if (request != session) {
             if (opened) {
-                esp_codec_dev_set_out_mute(speaker, true);
-                esp_codec_dev_close(speaker);
+                board_audio_stop(BOARD_AUDIO_RADIO);
                 ESP_LOGI(TAG, "%s live output stopped", ui_stations[station_of(session)]);
             }
-            opened = heard = false;
+            hardware_failed = opened = heard = false;
             session = request;
-            volume = 101;
         }
         if (!have_segment) {
             if (hardware_failed || atomic_load(&failed_fetch) == session) publish(session, RADIO_FAILED);
@@ -285,21 +230,21 @@ static void output_live(void *arg)
             continue;
         }
         if (segment.request == session && active(session) && !hardware_failed) {
-            if (!speaker) hardware_failed = create_speaker(&speaker) != ESP_OK;
-            if (!hardware_failed && !opened) {
-                esp_codec_dev_sample_info_t sample = {.sample_rate = 48000, .channel = 2, .bits_per_sample = 16};
-                opened = esp_codec_dev_open(speaker, &sample) == ESP_CODEC_DEV_OK;
-                hardware_failed = !opened;
+            if (!opened) {
+                const esp_err_t result = board_audio_start(BOARD_AUDIO_RADIO, atomic_load(&level));
+                opened = result == ESP_OK;
+                hardware_failed = !opened && result != ESP_ERR_TIMEOUT;
+                if (hardware_failed) ESP_LOGW(TAG, "Audio start failed: %s", esp_err_to_name(result));
             }
-            if (!hardware_failed) {
-                size_t bytes = play_segment(segment, speaker, &volume);
+            if (opened) {
+                size_t bytes = play_segment(segment);
                 if (bytes) {
                     heard = true;
                     last_pcm = esp_timer_get_time();
                     ESP_LOGI(TAG, "%s TS #%lu: %u PCM bytes at 48 kHz stereo",
                              ui_stations[station_of(session)], segment.sequence, (unsigned)bytes);
                 } else publish(session, RADIO_FAILED);
-            } else publish(session, RADIO_FAILED);
+            } else if (hardware_failed) publish(session, RADIO_FAILED);
         }
         xQueueSend(free_segments, &segment, 0);
     }

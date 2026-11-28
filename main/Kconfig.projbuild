@@ -1,0 +1,11 @@
+menu "JC-02 Debug"
+
+config JC02_DEBUG_KEYS
+    bool "Enable USB key automation"
+    depends on ESP_CONSOLE_USB_SERIAL_JTAG
+    default n
+    help
+        Accept JC02 commands through the USB Serial/JTAG console to queue
+        UI key events and read UI state for local device tests.
+
+endmenu

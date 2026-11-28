@@ -88,14 +88,14 @@ static void radio(void)
     const unsigned saved_volume = ui.prefs.volume;
     const unsigned saved_revision = ui.prefs_revision;
     key(UI_CONFIRM_HOLD);
-    assert(ui.radio_volume && ui_volume(&ui) == saved_volume);
+    assert(ui.volume_overlay && ui_volume(&ui) == saved_volume);
     key(UI_PREVIOUS);
     assert(ui_volume(&ui) == saved_volume - 10 && ui.prefs.volume == saved_volume);
     assert(ui.radio_station == STATION_ECONOMY && ui.focus == STATION_CHINA &&
            ui.radio == RADIO_ONLINE && ui.radio_epoch == epoch && ui.prefs_revision == saved_revision);
     snapshot("radio-volume");
     key(UI_CONFIRM);
-    assert(!ui.radio_volume && ui.prefs.volume == saved_volume - 10 &&
+    assert(!ui.volume_overlay && ui.prefs.volume == saved_volume - 10 &&
            ui.prefs_revision == saved_revision + 1 && ui.radio_epoch == epoch);
     key(UI_CONFIRM);
     assert(ui.radio_station == STATION_CHINA && ui.radio == RADIO_CONNECTING && ui.radio_epoch != epoch);
@@ -104,16 +104,16 @@ static void radio(void)
     epoch = ui.radio_epoch;
     ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
     wait_ms(30000);
-    assert(ui.screen == UI_STANDBY_CLOCK && ui_radio_volume_available(&ui));
+    assert(ui.screen == UI_STANDBY_CLOCK && ui_quick_volume_available(&ui));
     key(UI_CONFIRM_HOLD);
-    assert(ui.screen == UI_RADIO && ui.radio_volume && ui.focus == STATION_CHINA && ui.radio_epoch == epoch);
+    assert(ui.screen == UI_RADIO && ui.volume_overlay && ui.focus == STATION_CHINA && ui.radio_epoch == epoch);
     key(UI_NEXT);
     wait_ms(30000);
     assert(ui.screen == UI_STANDBY_CLOCK && ui_volume(&ui) == saved_volume);
     key(UI_CONFIRM);
-    assert(ui.screen == UI_RADIO && ui.radio_volume);
+    assert(ui.screen == UI_RADIO && ui.volume_overlay);
     key(UI_CONFIRM);
-    assert(!ui.radio_volume && ui.prefs.volume == saved_volume && ui.radio_epoch == epoch);
+    assert(!ui.volume_overlay && ui.prefs.volume == saved_volume && ui.radio_epoch == epoch);
 
     key(UI_NEXT);
     label("音乐之声");
@@ -233,8 +233,21 @@ static void reminders_and_access(void)
     open("返回", UI_SETTINGS);
 
     open("整点报时", UI_CHIME);
+    open("试听报时", UI_CHIME);
+    assert(!ui.chime_preview && ui.prefs.chime == UI_CHIME_OFF);
+    key(UI_PREVIOUS);
     key(UI_CONFIRM);
-    assert(ui.prefs.chime == 1);
+    assert(ui.prefs.chime == UI_CHIME_VOICE);
+    unsigned chime_revision = ui.prefs_revision;
+    open("试听报时", UI_CHIME);
+    assert(ui.chime_preview && ui.prefs_revision == chime_revision);
+    ui.chime_preview = false;
+    key(UI_PREVIOUS);
+    key(UI_CONFIRM);
+    assert(ui.prefs.chime == UI_CHIME_BELL);
+    open("试听报时", UI_CHIME);
+    assert(ui.chime_preview);
+    ui.chime_preview = false;
     open("返回", UI_SETTINGS);
 
     open("配置网络", UI_WIFI);
@@ -262,16 +275,90 @@ static void reminders_and_access(void)
 static void dialogue_and_power(void)
 {
     open("小智 AI", UI_AI);
+    const uint64_t idle_since = ui.idle_since;
+    assert(!ui_eyes_animated(&ui) && ui.eye_idle_at > now && ui.eye_idle_at - now < 5000);
+    wait_ms((unsigned)(ui.eye_idle_at - now));
+    assert(ui_eyes_animated(&ui) && ui.idle_since == idle_since);
+    static uint16_t full_frame[LCD_WIDTH * LCD_HEIGHT];
+    const UiDisplayData display = {.battery = 86};
+    ui_render(pixels, &ui, sample_time, &display);
+    wait_ms(370);
+    ui_render(full_frame, &ui, sample_time, &display);
+    assert(memcmp(pixels, full_frame, sizeof(full_frame)) != 0);
+    ui_render_eyes(pixels, &ui);
+    assert(memcmp(pixels, full_frame, sizeof(full_frame)) == 0);
+    wait_ms(UI_EYE_IDLE_MS - 370);
+    assert(!ui_eyes_animated(&ui) && ui.eye_idle_at > now && ui.idle_since == idle_since);
+    ui_set_signal(&ui, 0);
     key(UI_CONFIRM);
-    assert(ui.dialogue == AI_LISTEN);
-    wait_ms(2400);
+    assert(ui.dialogue == AI_OFFLINE && ui.voice_action == UI_VOICE_NONE);
+    ui_set_signal(&ui, 3);
+    key(UI_CONFIRM);
+    uint32_t session = ui.voice_session;
+    assert(ui.dialogue == AI_CONNECTING && ui.voice_active && ui.voice_action == UI_VOICE_START);
+    assert(ui_eyes_animated(&ui));
+    wait_ms(5000);
+    assert(ui.dialogue == AI_CONNECTING && !ui_eyes_animated(&ui));
+    ui_voice_feedback(&ui, session, AI_BINDING, "123456");
+    assert(ui.dialogue == AI_BINDING && strcmp(ui.voice_code, "123456") == 0);
+    ui_voice_feedback(&ui, session + 1, AI_REPLY, "");
+    assert(ui.dialogue == AI_BINDING);
+    ui_voice_feedback(&ui, session, AI_LISTEN, "");
+    key(UI_CONFIRM);
+    assert(ui.dialogue == AI_LISTEN && ui.voice_action == UI_VOICE_FINISH);
+    ui_voice_feedback(&ui, session, AI_THINK, "");
     assert(ui.dialogue == AI_THINK);
-    wait_ms(1500);
-    assert(ui.dialogue == AI_REPLY);
+    UiVoiceCaptions captions = {
+        .user = "你好，今天武汉的天气怎么样？",
+        .assistant = "可以，我来帮你看看今天的天气。出门前也记得看看晚上的温度和降雨情况。",
+    };
+    ui_voice_captions(&ui, session + 1, &captions);
+    assert(!ui.captions.user[0]);
+    ui_voice_captions(&ui, session, &captions);
+    assert(strcmp(ui.captions.user, captions.user) == 0 &&
+           strcmp(ui.captions.assistant, captions.assistant) == 0);
+    const unsigned revision = ui.draw_revision;
+    wait_ms(UI_VOICE_PAGE_MS);
+    assert(ui.draw_revision > revision);
+    ui_voice_feedback(&ui, session, AI_REPLY, "");
+    assert(ui.dialogue == AI_REPLY && ui_eyes_animated(&ui));
+    wait_ms(UI_EYE_REPLY_MS);
+    assert(ui.dialogue == AI_REPLY && !ui_eyes_animated(&ui));
     snapshot("dialogue");
-    key(UI_CONFIRM);
-    assert(ui.dialogue == AI_IDLE);
+    ui.voice_action = UI_VOICE_NONE;
+    ui_voice_feedback(&ui, session, AI_LISTEN, "");
+    assert(ui.dialogue == AI_LISTEN && ui.voice_active && ui.voice_session == session &&
+           ui.voice_action == UI_VOICE_NONE);
+    assert(strcmp(ui.captions.assistant, captions.assistant) == 0);
+    ui_voice_feedback(&ui, session, AI_THINK, "");
+    ui_voice_feedback(&ui, session, AI_REPLY, "");
+    assert(ui.dialogue == AI_REPLY && ui.voice_session == session);
+    const unsigned saved_volume = ui.prefs.volume;
+    const unsigned saved_revision = ui.prefs_revision;
+    key(UI_CONFIRM_HOLD);
+    assert(ui_quick_volume_available(&ui) && ui.volume_overlay && ui.dialogue == AI_REPLY);
+    assert(!ui_eyes_animated(&ui));
+    key(UI_PREVIOUS);
+    assert(ui_volume(&ui) == saved_volume - 10 && ui.prefs.volume == saved_volume);
     key(UI_NEXT);
+    assert(ui_volume(&ui) == saved_volume && ui.screen == UI_AI && ui.voice_action == UI_VOICE_NONE);
+    key(UI_PREVIOUS);
+    ui_voice_feedback(&ui, session, AI_LISTEN, "");
+    key(UI_CONFIRM);
+    assert(!ui.volume_overlay && ui.prefs.volume == saved_volume - 10 && ui.prefs_revision == saved_revision + 1);
+    assert(ui.dialogue == AI_LISTEN && ui.voice_active && ui.voice_session == session &&
+           ui.voice_action == UI_VOICE_NONE && strcmp(ui.captions.assistant, captions.assistant) == 0);
+    ui_voice_feedback(&ui, session, AI_REPLY, "");
+    key(UI_CONFIRM);
+    assert(ui.dialogue == AI_IDLE && !ui.voice_active && ui.voice_action == UI_VOICE_CANCEL);
+    key(UI_CONFIRM_HOLD);
+    key(UI_NEXT);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_CLOCK && !ui.volume_overlay && ui_volume(&ui) == saved_volume - 10);
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_AI && ui.dialogue == AI_IDLE);
+    key(UI_NEXT);
+    assert(!ui.captions.user[0] && !ui.captions.assistant[0]);
     label("小智 AI");
     open("相册", UI_GALLERY);
     key(UI_NEXT);

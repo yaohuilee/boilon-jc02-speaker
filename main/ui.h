@@ -14,10 +14,18 @@ typedef enum {
 
 typedef enum { UI_CONFIRM, UI_PREVIOUS, UI_NEXT, UI_CONFIRM_HOLD } UiKey;
 typedef enum { UI_GRID4, UI_GRID9, UI_CAROUSEL, UI_LAYOUT_COUNT } UiLayout;
+typedef enum { UI_CHIME_OFF, UI_CHIME_VOICE, UI_CHIME_BELL } UiChime;
 typedef enum { UI_NO_POWER_CHANGE, UI_POWER_RESTART, UI_POWER_SLEEP } UiPower;
 typedef enum { RADIO_STOPPED, RADIO_CONNECTING, RADIO_ONLINE, RADIO_OFFLINE, RADIO_BUFFERING, RADIO_FAILED } UiRadio;
 typedef enum { STATION_ECONOMY, STATION_CHINA, STATION_MUSIC, UI_STATION_COUNT } UiStation;
-typedef enum { AI_IDLE, AI_LISTEN, AI_THINK, AI_REPLY } UiDialogue;
+typedef enum { AI_IDLE, AI_CONNECTING, AI_BINDING, AI_LISTEN, AI_THINK, AI_REPLY, AI_OFFLINE, AI_ERROR } UiDialogue;
+typedef enum { UI_EYE_BLINK, UI_EYE_LEFT, UI_EYE_RIGHT, UI_EYE_DROWSY, UI_EYE_GESTURE_COUNT } UiEyeGesture;
+enum { UI_EYE_IDLE_MS = 1100, UI_EYE_WAKE_MS = 480, UI_EYE_REPLY_MS = 480 };
+typedef enum { UI_VOICE_NONE, UI_VOICE_START, UI_VOICE_FINISH, UI_VOICE_CANCEL } UiVoiceAction;
+enum { UI_VOICE_CODE_SIZE = 13, UI_VOICE_TEXT_SIZE = 241, UI_VOICE_PAGE_MS = 2600 };
+typedef struct {
+    char user[UI_VOICE_TEXT_SIZE], assistant[UI_VOICE_TEXT_SIZE];
+} UiVoiceCaptions;
 typedef enum {
     ICON_NONE, ICON_RADIO, ICON_MUSIC, ICON_SETTINGS, ICON_CLOCK, ICON_AI, ICON_PHOTO,
     ICON_WIFI, ICON_SUN, ICON_AUDIO, ICON_BELL, ICON_SPEECH, ICON_WEB, ICON_GRID,
@@ -46,17 +54,27 @@ typedef struct {
     UiStation radio_station;
     unsigned prefs_revision, draw_revision, web_code;
     uint64_t now, idle_since, deadline, photo_deadline, web_expires;
-    uint32_t radio_epoch;
+    uint32_t radio_epoch, voice_session;
     uint32_t random;
     uint8_t signal, level;
     int8_t carousel_step;
     uint64_t carousel_started;
-    bool picking_photo, radio_volume;
+    bool picking_photo, volume_overlay, voice_active, chime_preview;
     UiRadio radio;
     UiDialogue dialogue;
+    uint64_t dialogue_at, eye_idle_at;
+    UiEyeGesture eye_gesture;
+    UiVoiceAction voice_action;
+    char voice_code[UI_VOICE_CODE_SIZE];
+    UiVoiceCaptions captions;
+    uint64_t user_caption_at, assistant_caption_at;
 } Ui;
 
 enum { UI_PHOTO_COUNT = 3, UI_CAROUSEL_MS = 420 };
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern const char *const ui_stations[UI_STATION_COUNT];
 extern const char *const ui_photos[UI_PHOTO_COUNT];
 extern const unsigned ui_album_intervals[];
@@ -68,11 +86,18 @@ void ui_key(Ui *ui, UiKey key, uint64_t now);
 void ui_tick(Ui *ui, uint64_t now);
 void ui_set_signal(Ui *ui, unsigned signal);
 void ui_radio_feedback(Ui *ui, uint32_t epoch, UiRadio state);
+void ui_voice_feedback(Ui *ui, uint32_t session, UiDialogue state, const char *code);
+void ui_voice_captions(Ui *ui, uint32_t session, const UiVoiceCaptions *captions);
 const char *ui_title(UiScreen screen);
 unsigned ui_count(const Ui *ui);
 UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity);
 const char *ui_reminder_text(const Ui *ui);
 unsigned ui_backlight(const Ui *ui);
 unsigned ui_volume(const Ui *ui);
-bool ui_radio_volume_available(const Ui *ui);
+bool ui_quick_volume_available(const Ui *ui);
+bool ui_eyes_animated(const Ui *ui);
 bool ui_is_menu(UiScreen screen);
+
+#ifdef __cplusplus
+}
+#endif

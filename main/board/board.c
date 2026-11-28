@@ -117,15 +117,20 @@ esp_err_t board_backlight(unsigned percent)
     return ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
-esp_err_t board_present(const uint16_t *frame)
+esp_err_t board_present_rows(const uint16_t *frame, int top, int bottom)
 {
-    for (int y = 0; y < LCD_HEIGHT; y += STRIP) {
-        const int rows = LCD_HEIGHT - y < STRIP ? LCD_HEIGHT - y : STRIP;
+    for (int y = top; y < bottom; y += STRIP) {
+        const int rows = bottom - y < STRIP ? bottom - y : STRIP;
         for (int i = 0; i < LCD_WIDTH * rows; ++i) strip[i] = __builtin_bswap16(frame[y * LCD_WIDTH + i]);
         ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(panel, 0, y, LCD_WIDTH, y + rows, strip), TAG, "panel write");
         ESP_RETURN_ON_FALSE(xSemaphoreTake(transferred, pdMS_TO_TICKS(200)) == pdTRUE, ESP_ERR_TIMEOUT, TAG, "panel DMA");
     }
     return ESP_OK;
+}
+
+esp_err_t board_present(const uint16_t *frame)
+{
+    return board_present_rows(frame, 0, LCD_HEIGHT);
 }
 
 int board_battery(void)
