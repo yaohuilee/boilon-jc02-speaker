@@ -1,55 +1,44 @@
 # boilon JC-02 开源音箱固件
 
-适用于 boilon Mini Wireless Smart AI Speaker（Model: JC-02）的开源固件项目。项目从网络收音机起步，逐步支持 microSD 本地播放和音质调校。
+为 boilon JC-02 智能音箱开发的开源 ESP32-S3 固件。通过机身三个按键，可以听央广直播、和小智 AI 连续对话，或把音箱用作时钟和报时器。
 
-根目录是可构建的 ESP32-S3 固件工程。已实现三键导航、时钟和相册待机、设置保存、热点配网、国内 SNTP 主备和局域网 Web 登录。收音机接入三个央广频道，小智 AI 支持真实连续对话、设备端 MCP 和快捷音量。整点报时提供「小乐」离线语音和江汉关钟声。各功能的完成度和实机验证范围见[固件交互说明](docs/firmware-ui.md)。
+## 界面演示
 
-## 构建
+![JC-02 固件界面预览，包含九宫格主菜单、收音机直播、小智 AI 对话、待机数字时钟、四宫格系统设置和整点报时试听](evidence/firmware-ui-preview.png)
 
-激活 ESP-IDF 5.5.3 后，在仓库根目录执行：
+界面由当前固件绘制，字幕和状态使用示例数据。
 
-```sh
-idf.py build
-```
+## 可以用它做什么
 
-工程默认目标为 ESP32-S3。构建输出为 `build/jc02.bin`。本工程使用独立的 factory 分区布局，实机验证前按[备份与恢复记录](docs/bring-up.md)保护原固件。
+### 听收音机、和小智对话
 
-首次配置会下载并校验固定版本的乐鑫 ESP-TTS ESP32-S3 库和「小乐」音库，保存在构建目录的 `tts-xiaole/`，其中含乐鑫许可证。完整的烧录清单 `build/flash_args` 包含分区表及 `voice_data` 音库。首次升级到语音报时版需要写入这两项。
+- **收音机**可听经济之声、中国之声和音乐之声。中键和下键浏览电台，当前节目继续播放。短按上键播放、切台或停止。
+- **小智 AI**联网后可沿用已有设备绑定。上键开始说话，下键退出。屏幕显示识别和回复字幕，播完自动恢复聆听。通过小智可查询时间、Wi-Fi 信号、电量和内外网 IP，也可调节亮度和音量。
+- 在收音机和小智页面都可**长按上键调音量**。中键减、下键加，短按上键保存并返回。
 
-## USB 按键自动化
+### 看时间、听报时、浏览相册
 
-默认构建关闭调试入口。要单独构建调试固件，在 ESP-IDF 环境中运行以下命令，配置和产物都放在 `build/debug/`。也可以在 `menuconfig` 的 `JC-02 Debug` 菜单开启 `Enable USB key automation`。
+- **时钟**可选数字或指针样式，显示日期与星期。数字钟支持 12/24 小时制，可选择是否显示秒。从主菜单打开时钟会保留当前亮度。
+- **整点报时**可选「小乐」普通话离线播报或江汉关钟声，也可在设置页试听。江汉关模式在 08:00–12:00 和 14:00–21:00 的整点先奏《威斯敏斯特》，再按 12 小时制敲点。
+- **相册与待机**可用中键和下键浏览内置静态图和动图。待机可显示时钟或相册，等待时间可调。相册支持固定一张或按设定间隔轮播，也能单独设置待机亮度。
 
-```sh
-idf.py -B build/debug -DSDKCONFIG=build/debug/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.debug.defaults" build
-```
+### 三键操作、网络与设置
 
-烧录调试固件后，通过 USB 串口运行下列命令。将 `COM10` 改为设备实际端口，先关闭占用同一串口的监视器。脚本使用 ESP-IDF Python 环境中的 `pyserial`。
+- **三键导航**使用上键确认、中键向前、下键向后。主菜单和系统设置都支持四宫格、九宫格和跑马灯，可在「菜单布局」里切换。
+- **配置网络**时，先用手机连接设备屏幕上的热点，再扫二维码打开配网页。联网后设备自动对时，首选阿里云，腾讯云备用。界面按北京时间显示。
+- **Web 配置**可用局域网浏览器扫码打开，再输入设备屏幕上的六位登录码。登录码每分钟更新，退出该页面会关闭服务。目前提供登录验证。
+- **屏幕亮度和音量**可在系统设置里实时预览并保存。重启和关机均有确认步骤。
 
-```sh
-python tools/jc02_debug.py COM10 ping
-python tools/jc02_debug.py COM10 key confirm
-python tools/jc02_debug.py COM10 key confirm_hold
-python tools/jc02_debug.py COM10 status
-```
+microSD 本地音乐、可调度的闹钟与定时语音提醒、Web 后台编辑和相册上传仍在开发。
 
-按键名称为 `confirm`（上键）、`previous`（中键）、`next`（下键）和 `confirm_hold`（长按上键）。长按模拟的是应用按键事件，例如调出播放中的收音机音量，深度休眠唤醒仍需要实物按键。
+## 文档导航
 
-测试程序也可以直接以 115200 波特率发送 `JC02 PING`、`JC02 KEY confirm`、`JC02 STATUS` 等 ASCII 命令，每条以换行结束。设备日志和应答共用同一串口。一次发送一条命令并等候以 `JC02 OK` 或 `JC02 ERR` 开头的应答。`JC02 OK KEY` 表示按键已入队，后续可轮询 `STATUS` 等待界面进入预期状态。`screen`、`dialogue` 和 `radio` 的数值对应 `main/ui.h` 中的枚举。队列满时会返回 `JC02 ERR BUSY`。
-
-## 技术资料
-
-- [开发记录](docs/development-log.md) · 原型、固件与实机验证进度。
-
-- [硬件探测与引脚表](docs/hardware.md) · 主控、存储、音频、LCD、三键、电源、microSD 和 RTC。
-- [LCD 网格实拍与圆角测量](docs/display.md) · 240 × 296 画布和可视边界。
-- [备份、恢复与实机验证](docs/bring-up.md) · 原机恢复流程和已测功能。
-- [硬件测试数据](docs/test-results.md) · PSRAM、音频、按键、ADC、microSD 和 RTC 的实测条件与结果。
-- [网络电台播放验证](docs/internet-radio.md) · 直播源、音频格式、播放链路与按键基线。
-- [小智 AI、共用音频与整点报时](docs/voice-and-chime.md) · 设备绑定、会话、MCP、「小乐」音库和江汉关音源迭代。
-
-## 下一阶段
-
-1. 复测报时跨整点、待机和前台音频冲突，确认「小乐」离线合成听感，继续比较江汉关音源的底噪与余韵。
-2. 实现多组闹钟、定时语音提示和 Web 后台编辑，加入相册上传和外部图片/GIF 播放。
-3. 接入 microSD 本地曲目扫描、解码和播放，补充收音机长时间播放及断线恢复验证。
+| 想了解什么 | 阅读入口 |
+| --- | --- |
+| 操作路径和功能验收状态 | [固件交互说明](docs/firmware-ui.md) |
+| 编译固件、运行主机测试、模拟按键 | [构建与调试](docs/build-and-debug.md) |
+| 备份、恢复、分区和当前实机版本 | [实机验证与恢复](docs/bring-up.md) |
+| 板卡、引脚和屏幕 | [硬件探测与引脚表](docs/hardware.md) · [LCD 实拍与圆角测量](docs/display.md) · [硬件测试数据](docs/test-results.md) |
+| 收音机、小智和报时的技术实现 | [网络电台播放验证](docs/internet-radio.md) · [小智 AI、音频与报时](docs/voice-and-chime.md) |
+| 研发经过和下一阶段工作 | [开发记录](docs/development-log.md) |
+| 项目授权和第三方素材来源 | [MIT 许可证](LICENSE) · [第三方许可与来源](THIRD_PARTY_NOTICES.md) |

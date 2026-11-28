@@ -49,13 +49,13 @@ python -m esptool --chip esp32s3 --port PORT --after hard_reset verify_flash 0x0
 
 | 本地文件 | SHA-256 |
 | --- | --- |
-| `build/jc02.bin`（本次烧录） | `58a6c64946acee8f6bf068b4e227a6d2495ca6477798598a834f9c0b4afb380c` |
-| `build/jc02.elf`（本次构建） | `82cf295dc77bf7e98c2128d3a18a0c43a887a6802dc25edf0fcccc9f1a9ee23f` |
+| `build/jianghan-audio/jc02-extracted-tested.bin`（实测应用存档） | `58a6c64946acee8f6bf068b4e227a6d2495ca6477798598a834f9c0b4afb380c` |
+| `build/jianghan-audio/jc02-extracted-tested.elf`（实测 ELF 存档） | `82cf295dc77bf7e98c2128d3a18a0c43a887a6802dc25edf0fcccc9f1a9ee23f` |
 | `build/jianghan-audio/jc02-raw-rollback.bin`（未降噪版） | `9fe5b0ef1a5a7f1df434febf287ca92521db2882a8e4df8719f83fadc360bf7e` |
-| `main/assets/chime_audio.bin`（提取版音频） | `6a425850a098b79a0a7e028d27fa9fc10dd907944f86c4d5ba3f945914811e42` |
+| `build/jianghan-audio/chime-extracted-tested.bin`（提取版音频存档） | `6a425850a098b79a0a7e028d27fa9fc10dd907944f86c4d5ba3f945914811e42` |
 | `build/tts-xiaole/esp_tts_voice_data_xiaole.dat` | `e4aaadc1566b984e3ffc47f654ff52ed3fb8f5af420ffb187bd8a8741706d382` |
 
-`build/jc02.bin` 和 `build/jc02.elf` 是构建输出，后续构建可覆盖。上表的摘要用于识别本次实测产物。
+上表摘要用于识别实测产物。当前仓库默认素材已更新为合成钟声和原创相册样片，构建输出与上表的试验镜像不同。样机仍运行先前的提取版。
 
 未降噪回退镜像仅对应当前自研分区布局中的 `0x020000` 应用。恢复出厂固件应使用原机整片备份和本页开头的整片校验流程。两种备份用途不同。
 

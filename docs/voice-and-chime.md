@@ -29,7 +29,7 @@
 | --- | --- |
 | 关闭 | 不自动报时。 |
 | 语音报时 | 按北京时间全天整点播报。乐鑫「小乐」合成 16 kHz、16 位单声道，再转为 48 kHz 双声道输出。 |
-| 江汉关钟声 | 08:00–12:00 与 14:00–21:00 的整点奏完整旋律，随后按 12 小时制敲点。13:00 和夜间静默。当前素材来自江汉关现场录音。 |
+| 江汉关钟声 | 08:00–12:00 与 14:00–21:00 的整点奏完整旋律，随后按 12 小时制敲点。13:00 和夜间静默。当前源码的默认音源为项目合成钟声。 |
 
 首次获得有效时间时不补报，时钟大步跳变也不补报。运行期间回拨到已处理过的小时不会重复报时。调暗的待机状态可报时。试听适用于当前启用的方式，不受钟声静默时段限制。未对时时以 08:00 作为试听时刻。
 
@@ -41,7 +41,7 @@
 
 | 版本 | 结果 |
 | --- | --- |
-| 合成钟声 | 早期以合成《威斯敏斯特》和敲点验证播放流程。 |
+| 合成钟声 | 早期以合成《威斯敏斯特》和敲点验证播放流程。重新作为当前仓库默认素材，可以直接从生成脚本重建。 |
 | 原始版 | 只裁剪现场录音，保留现场车流和音量。实机试听完整播放，用户确认能听到，听感仍需调整。 |
 | 轻度、强降噪和增厚 | 分别估计环境底噪、进一步压低车流频段、提升已识别的钟声低中频。生成试听文件。 |
 | 固定窄带版 | 保留钟声共振频段，用户继续关注背景残音和敲击自然度。 |
@@ -49,12 +49,14 @@
 
 另对比了 Seth Thomas、Gustav Becker 和大本钟档案的公开样本。室内挂钟与江汉关的听感相差明显，大本钟备选的敲点间隔更短。公开报道提到武汉音乐学院学者曾参与制作江汉关电子钟声，尚未取得公开母带或这段现场素材的再分发授权。[电子钟声报道](https://m.thepaper.cn/newsDetail_forward_26090086) · [大本钟档案样本](https://freesound.org/people/craigsmith/sounds/438221/)
 
-本机试听、处理脚本和串口记录在忽略的 `build/jianghan-audio/`。当前输入文件为 `jianghan-18h-melody-extracted.wav`（25.58 秒）和 `jianghan-18h-strike-extracted.wav`（4.87 秒）。使用 Python 3.12 和 FFmpeg 将两段打包成 24 kHz 单声道 IMA ADPCM，编译时嵌入应用。打包步骤不做额外降噪或增益调整。
+本机试听、处理脚本和串口记录在忽略的 `build/jianghan-audio/`。实机提取版的输入文件为 `jianghan-18h-melody-extracted.wav`（25.58 秒）和 `jianghan-18h-strike-extracted.wav`（4.87 秒）。这些试验录音保留在本地。当前仓库内嵌资源可用 Python 3.12 直接重新合成。编码为 24 kHz 单声道 IMA ADPCM。[素材许可与分发说明](../THIRD_PARTY_NOTICES.md)
 
 ```sh
-python tools/generate_chime_audio.py build/jianghan-audio/jianghan-18h-melody-extracted.wav build/jianghan-audio/jianghan-18h-strike-extracted.wav
+python tools/generate_chime_audio.py
 idf.py build
 ```
+
+如果使用有相应授权的定制音源，生成脚本接受两段音频路径及 `--ffmpeg`。第一段是完整旋律，第二段是一次带余韵的敲点。打包步骤只转换采样格式及编码。
 
 ## 验证范围
 
