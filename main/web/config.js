@@ -33,6 +33,41 @@ function markSection() {
 markSection();
 window.addEventListener("hashchange", markSection);
 
+function enableProbe(button, field, result, route, parameter) {
+    button.disabled = false;
+    button.addEventListener("click", async () => {
+        if (!field.reportValidity()) return;
+        const source = field.value;
+        button.disabled = true;
+        result.hidden = false;
+        result.className = "notice info";
+        result.textContent = "正在通过音箱测试地址…";
+        try {
+            const response = await fetch(route, {
+                method: "POST",
+                headers: {"Content-Type": "application/x-www-form-urlencoded"},
+                body: new URLSearchParams({action: "probe", [parameter]: source}),
+            });
+            const text = await response.text();
+            result.className = response.ok ? "notice success" : "notice error";
+            result.textContent = response.status === 404 ? "会话已结束，请重新登录。" : text;
+        } catch {
+            result.className = "notice error";
+            result.textContent = "无法连接音箱，请检查 Web 配置是否仍开启。";
+        } finally {
+            button.disabled = false;
+            if (field.value !== source) result.hidden = true;
+        }
+    });
+    field.addEventListener("input", () => { result.hidden = true; });
+}
+
+for (const button of document.querySelectorAll("[data-time-probe]")) {
+    const key = button.dataset.timeProbe;
+    enableProbe(button, button.form.elements.namedItem(key),
+                button.form.querySelector(`[data-time-status="${key}"]`), "/time", "server");
+}
+
 for (const field of document.querySelectorAll("[data-max-bytes]")) {
     field.addEventListener("input", () => field.setCustomValidity(""));
 }
@@ -84,34 +119,8 @@ for (const form of document.querySelectorAll("[data-rule], [data-bytes]")) {
     }
     const probe = form.querySelector("[data-probe]");
     if (probe) {
-        const field = form.elements.namedItem("url");
-        const result = form.querySelector("[data-probe-status]");
-        probe.disabled = false;
-        probe.addEventListener("click", async () => {
-            if (!field.reportValidity()) return;
-            const source = field.value;
-            probe.disabled = true;
-            result.hidden = false;
-            result.className = "notice info";
-            result.textContent = "正在通过音箱测试地址…";
-            try {
-                const response = await fetch("/radio", {
-                    method: "POST",
-                    headers: {"Content-Type": "application/x-www-form-urlencoded"},
-                    body: new URLSearchParams({action: "probe", url: source}),
-                });
-                const text = await response.text();
-                result.className = response.ok ? "notice success" : "notice error";
-                result.textContent = response.status === 404 ? "会话已结束，请重新登录。" : text;
-            } catch {
-                result.className = "notice error";
-                result.textContent = "无法连接音箱，请检查 Web 配置是否仍开启。";
-            } finally {
-                probe.disabled = false;
-                if (field.value !== source) result.hidden = true;
-            }
-        });
-        field.addEventListener("input", () => { result.hidden = true; });
+        enableProbe(probe, form.elements.namedItem("url"),
+                    form.querySelector("[data-probe-status]"), "/radio", "url");
     }
 
     if (date) {

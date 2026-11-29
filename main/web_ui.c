@@ -6,6 +6,7 @@
 #include "alarm_store.h"
 #include "network.h"
 #include "radio_store.h"
+#include "time_sync.h"
 
 extern const char css_start[] asm("_binary_config_css_start");
 extern const char css_end[] asm("_binary_config_css_end");
@@ -47,8 +48,12 @@ esp_err_t web_ui_start(httpd_req_t *request, WebUiPage page, const char *title)
     if (chunk(request, page == WEB_UI_RADIO
         ? "<a href=/radio aria-current=page>"
         : "<a href=/radio>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, "<span class='nav-icon icon-radio' aria-hidden=true></span>电台</a>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, page == WEB_UI_TIME
+        ? "<a href=/time aria-current=page>"
+        : "<a href=/time>") != ESP_OK) return ESP_FAIL;
     return chunk(request,
-        "<span class='nav-icon icon-radio' aria-hidden=true></span>电台</a></nav></aside>"
+        "<span class='nav-icon icon-alarm' aria-hidden=true></span>对时</a></nav></aside>"
         "<div class=workspace><header class=topbar><span>设备配置</span>"
         "<span class=connection><i aria-hidden=true></i>局域网连接</span></header>"
         "<main class=content id=main>");
@@ -415,6 +420,61 @@ esp_err_t web_ui_radio(httpd_req_t *request)
              "<input type=hidden name=rev value=%u>"
              "<button class=btn name=action value=restore disabled>恢复默认电台</button></form>"
              "</section></main></div>", revision);
+    if (chunk(request, line) != ESP_OK) return ESP_FAIL;
+    return web_ui_end(request);
+}
+
+esp_err_t web_ui_time(httpd_req_t *request)
+{
+    const TimeSyncStatus status = time_sync_status();
+    char stamp[32] = "尚无成功记录";
+    if (status.last_sync) {
+        const time_t local = status.last_sync + 8 * 3600;
+        struct tm fields;
+#ifdef _WIN32
+        const bool formatted = gmtime_s(&fields, &local) == 0;
+#else
+        const bool formatted = gmtime_r(&local, &fields) != NULL;
+#endif
+        if (formatted) strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &fields);
+    }
+    if (web_ui_start(request, WEB_UI_TIME, "网络对时") != ESP_OK ||
+        chunk(request, "<div class=page-head><div><h1>网络对时</h1>"
+                       "<p class=muted>设置音箱自动对时使用的主服务器和备用服务器。</p></div>"
+                       "<span class=tag>北京时间</span></div><section class=panel>"
+                       "<div class=panel-head><div><h2>对时状态</h2>"
+                       "<p class=muted>刷新页面可查看最新状态。</p></div></div>") != ESP_OK) return ESP_FAIL;
+    char line[768];
+    const char *host = status.using_backup ? status.servers.backup : status.servers.primary;
+    snprintf(line, sizeof(line),
+             "<dl class=reminder-status><div><dt>设备时钟</dt><dd>%s</dd></div>"
+             "<div><dt>当前请求服务器</dt><dd>%s</dd></div><div><dt>本配置最近对时</dt><dd>%s</dd></div></dl>",
+             time(NULL) >= ALARM_TIME_VALID ? "时间有效" : "等待对时", status.running ? host : "等待联网或重试", stamp);
+    if (chunk(request, line) != ESP_OK || chunk(request, "</section><section class=panel>"
+        "<div class=panel-head><div><h2>对时服务器</h2>"
+        "<p class=muted>输入域名或 IPv4 地址。测试由音箱发出，不会调整设备时间。</p></div></div>") != ESP_OK) return ESP_FAIL;
+    char query[24];
+    if (httpd_req_get_url_query_str(request, query, sizeof(query)) == ESP_OK && !strcmp(query, "result=saved") &&
+        chunk(request, "<p class='notice success' role=status>已保存，音箱将从新的主服务器重新对时。</p>") != ESP_OK) {
+        return ESP_FAIL;
+    }
+    snprintf(line, sizeof(line),
+             "<form action=/time method=post class=stack>"
+             "<input type=hidden name=rev value=%u>"
+             "<label class=field>主服务器<input name=primary maxlength=63 value='%s' required></label>"
+             "<div class=actions><button type=button class=btn data-time-probe=primary disabled>测试主服务器</button></div>"
+             "<p class=notice role=status data-time-status=primary hidden></p>"
+             "<label class=field>备用服务器<input name=backup maxlength=63 value='%s' required></label>"
+             "<div class=actions><button type=button class=btn data-time-probe=backup disabled>测试备用服务器</button></div>"
+             "<p class=notice role=status data-time-status=backup hidden></p>",
+             status.revision, status.servers.primary, status.servers.backup);
+    if (chunk(request, line) != ESP_OK ||
+        chunk(request, "<div class=actions><button class='btn primary' name=action value=save>保存并重新对时</button>"
+                       "</div></form>") != ESP_OK) return ESP_FAIL;
+    snprintf(line, sizeof(line),
+             "<form action=/time method=post class=station-restore><input type=hidden name=rev value=%u>"
+             "<button class=btn name=action value=swap>互换已保存的主备服务器</button></form>"
+             "</section></main></div>", status.revision);
     if (chunk(request, line) != ESP_OK) return ESP_FAIL;
     return web_ui_end(request);
 }

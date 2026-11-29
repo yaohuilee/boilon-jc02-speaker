@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "app_main.c" "ui.c" "render.c" "network.c" "web_ui.c" "radio.c" "radio_catalog.c" "radio_hls.c" "radio_store.c" "music.c" "chime.c" "chime_schedule.c" "local_tts.c"
+    SRCS "app_main.c" "ui.c" "render.c" "network.c" "time_sync.c" "web_ui.c" "radio.c" "radio_catalog.c" "radio_hls.c" "radio_store.c" "music.c" "chime.c" "chime_schedule.c" "local_tts.c"
          "alarm_schedule.c" "alarm_store.c" "alarm_sound.c" "album.c" "album_web.c"
          "vendor/qrcodegen.c"
          "board/board.c" "board/audio.c" "board/sd_card.c" "board/esp_lcd_panel_gc9301.c"

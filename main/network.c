@@ -12,7 +12,6 @@
 #include "esp_http_server.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
-#include "esp_netif_sntp.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -23,6 +22,7 @@
 #include "nvs_flash.h"
 #include "radio.h"
 #include "radio_store.h"
+#include "time_sync.h"
 #include "vendor/qrcodegen.h"
 #include "web_ui.h"
 
@@ -35,7 +35,7 @@ static esp_netif_t *station;
 static esp_netif_t *access_point;
 static httpd_handle_t server;
 static UiScreen service;
-static bool configured, ap_on, trying, sntp_started;
+static bool configured, ap_on, trying;
 static uint64_t station_retry_at, service_retry_at;
 static NetworkCredentials saved, pending;
 static char hotspot[24], hotspot_password[13], web_url[40];
@@ -45,7 +45,6 @@ static atomic_uint_least32_t pin;
 static atomic_uint_least32_t local_address;
 static atomic_uint_least32_t station_leases;
 static atomic_bool station_has_lease;
-static atomic_bool time_sync_pending;
 static uint32_t trial_lease;
 static unsigned attempts, last_pin;
 static char web_session[33];
@@ -130,26 +129,6 @@ static void lost_station_lease(void *context, esp_event_base_t base, int32_t id,
     atomic_store(&station_has_lease, false);
 }
 
-static void time_synchronized(struct timeval *time_value)
-{
-    atomic_store(&time_sync_pending, true);
-}
-
-static void report_time_sync(void)
-{
-    if (!atomic_exchange(&time_sync_pending, false)) return;
-
-    time_t utc = time(NULL);
-    struct tm calendar;
-    char stamp[21];
-    if (!gmtime_r(&utc, &calendar) || !strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &calendar)) return;
-
-    unsigned primary = 0, fallback = 0;
-    esp_netif_sntp_reachability(0, &primary);
-    esp_netif_sntp_reachability(1, &fallback);
-    ESP_LOGI(TAG, "SNTP synchronized: %s, reachability primary=0x%02x fallback=0x%02x", stamp, primary, fallback);
-}
-
 esp_err_t network_init(void)
 {
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "network interface");
@@ -172,6 +151,7 @@ esp_err_t network_init(void)
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Wi-Fi start");
     load_network();
     load_previous_radio_network();
+    ESP_ERROR_CHECK_WITHOUT_ABORT(time_sync_init());
     uint8_t mac[6];
     ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP), TAG, "hotspot ID");
     snprintf(hotspot, sizeof(hotspot), "BOILON-JC02-%02X%02X", mac[4], mac[5]);
@@ -576,6 +556,92 @@ static esp_err_t post_radio_page(httpd_req_t *request)
     return html(request, "");
 }
 
+static esp_err_t get_time_page(httpd_req_t *request)
+{
+    if (!config_authorized(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    return web_ui_time(request);
+}
+
+static esp_err_t test_time_server(httpd_req_t *request, const char *server_name)
+{
+    httpd_resp_set_type(request, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    if (!time_server_valid(server_name)) {
+        httpd_resp_set_status(request, "400 Bad Request");
+        return httpd_resp_sendstr(request, "请输入服务器域名或 IPv4 地址。");
+    }
+    unsigned milliseconds;
+    char message[96];
+    switch (time_sync_probe(server_name, &milliseconds)) {
+    case TIME_PROBE_OK:
+        snprintf(message, sizeof(message), "收到有效 NTP 响应，往返约 %u ms。", milliseconds);
+        return httpd_resp_sendstr(request, message);
+    case TIME_PROBE_LOOKUP:
+        httpd_resp_set_status(request, "502 Bad Gateway");
+        return httpd_resp_sendstr(request, "无法解析服务器地址。");
+    case TIME_PROBE_TIMEOUT:
+        httpd_resp_set_status(request, "504 Gateway Timeout");
+        return httpd_resp_sendstr(request, "未收到 NTP 响应，请检查网络或服务器的 UDP 123 端口。");
+    case TIME_PROBE_REPLY:
+        httpd_resp_set_status(request, "502 Bad Gateway");
+        return httpd_resp_sendstr(request, "服务器返回的 NTP 响应无效或尚未同步。");
+    default:
+        httpd_resp_set_status(request, "502 Bad Gateway");
+        return httpd_resp_sendstr(request, "无法向 NTP 服务器发送请求。");
+    }
+}
+
+static esp_err_t post_time_page(httpd_req_t *request)
+{
+    if (!config_authorized(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    char type[40], body[512];
+    if (httpd_req_get_hdr_value_str(request, "Content-Type", type, sizeof(type)) != ESP_OK ||
+        strcmp(type, "application/x-www-form-urlencoded") || !receive_form(request, body, sizeof(body))) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, NULL);
+    }
+
+    TimeServers servers = {0};
+    char action[12] = "", probe[TIME_SERVER_BYTES] = "";
+    unsigned revision = 0;
+    bool valid = true;
+    char *rest = NULL;
+    for (char *field = strtok_r(body, "&", &rest); field; field = strtok_r(NULL, "&", &rest)) {
+        char *value = strchr(field, '=');
+        if (!value) continue;
+        *value++ = 0;
+        if (!strcmp(field, "action")) valid &= decode(value, action, sizeof(action));
+        else if (!strcmp(field, "rev")) valid &= form_number(value, &revision);
+        else if (!strcmp(field, "primary")) valid &= decode(value, servers.primary, sizeof(servers.primary));
+        else if (!strcmp(field, "backup")) valid &= decode(value, servers.backup, sizeof(servers.backup));
+        else if (!strcmp(field, "server")) valid &= decode(value, probe, sizeof(probe));
+    }
+    if (!strcmp(action, "probe")) return test_time_server(request, valid ? probe : "");
+    const TimeSyncStatus status = time_sync_status();
+    if (valid && !strcmp(action, "swap")) {
+        memcpy(servers.primary, status.servers.backup, sizeof(servers.primary));
+        memcpy(servers.backup, status.servers.primary, sizeof(servers.backup));
+    } else if (!valid || strcmp(action, "save")) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, NULL);
+    }
+
+    const esp_err_t result = time_sync_save(&servers, revision);
+    if (result == ESP_ERR_INVALID_ARG) {
+        httpd_resp_set_status(request, "400 Bad Request");
+        return web_ui_notice(request, "地址无效", "请输入两个不同的域名或 IPv4 地址。", "/time");
+    }
+    if (result == ESP_ERR_INVALID_STATE) {
+        httpd_resp_set_status(request, "409 Conflict");
+        return web_ui_notice(request, "对时配置已更新", "请返回查看当前设置后重试。", "/time");
+    }
+    if (result != ESP_OK) {
+        httpd_resp_set_status(request, "500 Internal Server Error");
+        return web_ui_notice(request, "保存失败", "设备暂时无法保存对时设置。", "/time");
+    }
+    httpd_resp_set_hdr(request, "Location", "/time?result=saved");
+    httpd_resp_set_status(request, "303 See Other");
+    return html(request, "");
+}
+
 static esp_err_t get_web_asset(httpd_req_t *request)
 {
     if (!is_local_endpoint(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
@@ -592,7 +658,7 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     config.lru_purge_enable = true;
     if (screen == UI_WEB) {
         config.stack_size = 10240;
-        config.max_uri_handlers = 15;
+        config.max_uri_handlers = 17;
         config.max_open_sockets = 5;
     }
     service = screen;
@@ -603,6 +669,8 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     const httpd_uri_t js = {.uri = "/config.js", .method = HTTP_GET, .handler = get_web_asset};
     const httpd_uri_t radio_get = {.uri = "/radio", .method = HTTP_GET, .handler = get_radio_page};
     const httpd_uri_t radio_post = {.uri = "/radio", .method = HTTP_POST, .handler = post_radio_page};
+    const httpd_uri_t time_get = {.uri = "/time", .method = HTTP_GET, .handler = get_time_page};
+    const httpd_uri_t time_post = {.uri = "/time", .method = HTTP_POST, .handler = post_time_page};
     if (httpd_start(&server, &config) != ESP_OK ||
         httpd_register_uri_handler(server, &get) != ESP_OK ||
         httpd_register_uri_handler(server, &post) != ESP_OK ||
@@ -610,7 +678,9 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
         httpd_register_uri_handler(server, &js) != ESP_OK ||
         (screen == UI_WEB && (album_web_register(server, config_authorized) != ESP_OK ||
                               httpd_register_uri_handler(server, &radio_get) != ESP_OK ||
-                              httpd_register_uri_handler(server, &radio_post) != ESP_OK))) {
+                              httpd_register_uri_handler(server, &radio_post) != ESP_OK ||
+                              httpd_register_uri_handler(server, &time_get) != ESP_OK ||
+                              httpd_register_uri_handler(server, &time_post) != ESP_OK))) {
         stop_server();
         return false;
     }
@@ -707,15 +777,7 @@ unsigned network_update(const Ui *ui, UiDisplayData *display)
         connect_station(&saved);
         station_retry_at = ui->now + 5000;
     }
-    if (connected && !sntp_started) {
-        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
-            2, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com"));
-        config.sync_cb = time_synchronized;
-        config.wait_for_sync = false;
-        sntp_started = esp_netif_sntp_init(&config) == ESP_OK;
-        if (sntp_started) ESP_LOGI(TAG, "SNTP started: %s, fallback %s", config.servers[0], config.servers[1]);
-    }
-    report_time_sync();
+    time_sync_update(connected, ui->now);
     if (ui->screen == UI_WEB) {
         if (service == UI_WEB && (!connected || atomic_load(&local_address) != info.ip.addr)) stop_server();
         if (connected && service == UI_OFF && ui->now >= service_retry_at) {
