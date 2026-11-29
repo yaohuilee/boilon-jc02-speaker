@@ -15,8 +15,10 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mp3_dec.h"
+#include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
 
 enum {
     PATH_BYTES = 1024, MAX_DEPTH = 8, INPUT_BYTES = 8192,
@@ -56,6 +58,34 @@ static uint32_t catalog_session, playback_session, playback_epoch;
 static unsigned catalog_revision;
 static MusicPlayback playback_state;
 static MusicCatalog published_catalog;
+
+enum { MUSIC_PREFS_VERSION = 1 };
+typedef struct { uint8_t version; MusicPrefs value; } StoredMusicPrefs;
+
+MusicPrefs music_load_prefs(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("jc02_ui", NVS_READONLY, &nvs) != ESP_OK) return (MusicPrefs){0};
+    StoredMusicPrefs saved;
+    size_t size = sizeof(saved);
+    const esp_err_t result = nvs_get_blob(nvs, "music", &saved, &size);
+    nvs_close(nvs);
+    return result == ESP_OK && size == sizeof(saved) && saved.version == MUSIC_PREFS_VERSION &&
+           saved.value.mode < MUSIC_MODE_COUNT ? saved.value : (MusicPrefs){0};
+}
+
+esp_err_t music_save_prefs(MusicPrefs prefs)
+{
+    nvs_handle_t nvs;
+    esp_err_t result = nvs_open("jc02_ui", NVS_READWRITE, &nvs);
+    if (result != ESP_OK) return result;
+    const StoredMusicPrefs saved = {.version = MUSIC_PREFS_VERSION, .value = prefs};
+    result = nvs_set_blob(nvs, "music", &saved, sizeof(saved));
+    if (result == ESP_OK) result = nvs_commit(nvs);
+    nvs_close(nvs);
+    return result;
+}
+
 #ifdef CONFIG_JC02_DEBUG_KEYS
 static atomic_uint pcm_frames;
 
@@ -184,7 +214,10 @@ static void scan_card(uint32_t session, bool *mounted_card)
             buffers->catalog.state = MUSIC_READY;
             qsort(buffers->paths, buffers->catalog.count, sizeof(buffers->paths[0]), compare_paths);
             for (unsigned i = 0; i < buffers->catalog.count; ++i) {
-                const char *name = strrchr(buffers->paths[i], '/') + 1;
+                const char *path = buffers->paths[i] + strlen(mount_path);
+                const uint32_t id = esp_rom_crc32_le(0, (const uint8_t *)path, strlen(path));
+                buffers->catalog.ids[i] = id ? id : UINT32_MAX;
+                const char *name = strrchr(path, '/') + 1;
                 size_t size = strlen(name) - 4;
                 if (size >= MUSIC_TITLE_BYTES) {
                     size = MUSIC_TITLE_BYTES - 1;
@@ -368,10 +401,10 @@ static bool write_pcm(Request request, MusicOutput *output, esp_ae_rate_cvt_hand
     return true;
 }
 
-static bool play_file(Request request, MusicOutput *output)
+static MusicPlayback play_file(Request request, MusicOutput *output)
 {
     FILE *file = fopen(buffers->paths[request.track], "rb");
-    if (!file) return false;
+    if (!file) return MUSIC_FAILED;
     esp_audio_simple_dec_cfg_t config = {.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3};
     esp_audio_simple_dec_handle_t decoder = NULL;
     const long end = audio_end(file);
@@ -433,7 +466,8 @@ static bool play_file(Request request, MusicOutput *output)
     if (converter) esp_ae_rate_cvt_close(converter);
     if (decoder) esp_audio_simple_dec_close(decoder);
     fclose(file);
-    return ok && heard;
+    if (!playing(request, NULL)) return MUSIC_STOPPED;
+    return ok && heard && remaining == 0 ? MUSIC_FINISHED : MUSIC_FAILED;
 }
 
 static void music_worker(void *context)
@@ -459,11 +493,12 @@ static void music_worker(void *context)
 #ifdef CONFIG_JC02_DEBUG_KEYS
             atomic_store_explicit(&pcm_frames, 0, memory_order_relaxed);
 #endif
-            const bool played = play_file(request, &output);
-            publish_playback(request, played ? MUSIC_STOPPED : MUSIC_FAILED);
+            publish_playback(request, play_file(request, &output));
             continue;
         }
-        close_audio(&output);
+        // At end of track, the UI will request the next epoch or send a stop.
+        // Keep the output open between consecutive tracks as during a manual switch.
+        if (!session || request.track < 0 || (unsigned)request.track >= buffers->catalog.count) close_audio(&output);
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
 }

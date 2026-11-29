@@ -65,6 +65,8 @@ typedef struct {
     uint32_t radio_epoch, voice_session;
     uint32_t music_session, music_epoch;
     unsigned music_track;
+    MusicPrefs music_prefs;
+    unsigned music_prefs_revision;
     const MusicCatalog *music_catalog;
     uint32_t random;
     uint8_t signal, level;
@@ -112,6 +114,7 @@ void ui_radio_catalog(Ui *ui, const RadioCatalog *catalog);
 const RadioStation *ui_radio_station(const Ui *ui);
 bool ui_music_page(const Ui *ui);
 bool ui_music_playing(const Ui *ui);
+const char *ui_music_mode_label(const Ui *ui);
 void ui_music_catalog(Ui *ui, const MusicCatalog *catalog);
 void ui_music_feedback(Ui *ui, MusicPlayback state);
 void ui_voice_feedback(Ui *ui, uint32_t session, UiDialogue state, const char *code);

@@ -41,7 +41,7 @@ static void handle_command(const char *line, QueueHandle_t events, const Ui *ui,
                  " music=%u music_epoch=%" PRIu32 " track=%u tracks=%u media=%u pcm_frames=%" PRIu32
                  " photos=%u photo=%u photo_id=%" PRIu32 " photo_frame=%u fixed_album=%" PRIu32
                  " rotate=%u standby_photo=%u fixed_sample=%u gallery_confirm=%u reminder_on=%u reminder_error=%u"
-                 " standby_delay=%u wake_ext0=%u",
+                 " standby_delay=%u wake_ext0=%u music_mode=%u",
                  (unsigned)ui->screen, ui->focus, (unsigned)ui->dialogue, (unsigned)ui->radio,
                  (unsigned)ui->signal, ui_volume(ui), (unsigned)ui->volume_overlay,
                  (unsigned)ui->prefs.alarms, (unsigned)ui->prefs.prompts,
@@ -53,7 +53,8 @@ static void handle_command(const char *line, QueueHandle_t events, const Ui *ui,
                  ui_photo_count(ui), ui->photo, ui_photo_id(ui), display->album_frame, ui->fixed_album_id,
                  ui->prefs.album_rotate, ui->prefs.standby_photo, ui->prefs.fixed_photo, ui->gallery_confirm,
                  ui->screen == UI_REMINDER && ui_reminder_enabled(ui), ui->reminder_save_failed,
-                 ui->prefs.standby_delay, esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0);
+                 ui->prefs.standby_delay, esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0,
+                 (unsigned)ui->music_prefs.mode);
         respond(status);
     } else if (strcmp(line, "JC02 MUSIC") == 0) {
         if (ui->screen != UI_LOCAL || !ui->music_catalog || ui->focus >= ui->music_catalog->count) {

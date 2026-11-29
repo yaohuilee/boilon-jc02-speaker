@@ -175,7 +175,8 @@ static void local_music(void)
     const uint32_t first_session = ui.music_session;
     key(UI_CONFIRM);
     assert(ui.screen == UI_LOCAL && ui.music_session != first_session && !ui.music_catalog);
-    catalog = (MusicCatalog){.state = MUSIC_READY, .count = 2, .titles = {"第一首", "A longer song title"}};
+    catalog = (MusicCatalog){.state = MUSIC_READY, .count = 2, .ids = {17, 42},
+                             .titles = {"第一首", "A longer song title"}};
     ui_music_catalog(&ui, &catalog);
     label("第一首");
     key(UI_CONFIRM);
@@ -205,12 +206,77 @@ static void local_music(void)
     key(UI_CONFIRM);
     ui_music_feedback(&ui, MUSIC_STOPPED);
     assert(!ui_music_playing(&ui));
+
+    find("第一首");
+    key(UI_CONFIRM);
+    const uint32_t before_finish = ui.music_epoch;
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(ui.music == MUSIC_STARTING && ui.music_track == 1 && ui.focus == 1 && ui.music_epoch != before_finish);
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(ui.music == MUSIC_STOPPED && ui.music_track == 1);
+
+    find("第一首");
+    key(UI_CONFIRM);
+    find("重新扫描");
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(ui.music == MUSIC_STARTING && ui.music_track == 1);
+    label("重新扫描");
+    ui_music_feedback(&ui, MUSIC_FAILED);
+    assert(ui.music == MUSIC_FAILED && ui.music_track == 1);
+
+    find("第一首");
+    key(UI_CONFIRM);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_CLOCK && ui.return_focus == 0);
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(ui.screen == UI_STANDBY_CLOCK && ui.return_focus == 1 && ui.music_track == 1);
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_LOCAL && ui.focus == 1);
+    key(UI_CONFIRM);
+    assert(!ui_music_playing(&ui));
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(!ui_music_playing(&ui));
     key(UI_CONFIRM);
     ui_alarm_ring(&ui, &(Alarm){7, 30, ALARM_DAILY, 1, "闹钟", 0}, 0);
     assert(ui.alarm_until && !ui_music_playing(&ui));
     key(UI_CONFIRM);
+
+    find("播放方式");
+    label("播放方式");
+    assert(ui.music_prefs.mode == MUSIC_SEQUENCE);
+    key(UI_CONFIRM);
+    assert(ui.music_prefs.mode == MUSIC_LOOP_LIST);
+    find("A longer song title");
+    key(UI_CONFIRM);
+    ui_music_feedback(&ui, MUSIC_PLAYING);
+    assert(ui.music_prefs.last_track_id == 42);
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(ui.music == MUSIC_STARTING && ui.music_track == 0 && ui.focus == 0);
+    ui_music_feedback(&ui, MUSIC_PLAYING);
+    const uint32_t before_mode_switch = ui.music_epoch;
+    find("播放方式");
+    key(UI_CONFIRM);
+    assert(ui.music_prefs.mode == MUSIC_LOOP_ONE && ui.music_epoch == before_mode_switch && ui.music == MUSIC_PLAYING);
+    snapshot("music-playback-mode");
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(ui.music == MUSIC_STARTING && ui.music_track == 0 && ui.music_epoch != before_mode_switch);
+    label("播放方式");
+    find("第一首");
+    key(UI_CONFIRM);
+    assert(!ui_music_playing(&ui) && ui.music_prefs.last_track_id == 17);
+
     open("返回", UI_HOME);
     assert(!ui_music_page(&ui));
+    open("本地音乐", UI_LOCAL);
+    catalog = (MusicCatalog){.state = MUSIC_READY, .count = 3, .ids = {81, 42, 17},
+                             .titles = {"New title", "第一首", "第一首"}};
+    ui_music_catalog(&ui, &catalog);
+    assert(ui.focus == 2 && ui.music_prefs.mode == MUSIC_LOOP_ONE && !ui_music_playing(&ui));
+    open("重新扫描", UI_LOCAL);
+    catalog.ids[2] = 99;
+    ui_music_catalog(&ui, &catalog);
+    assert(ui.focus == 0 && !ui_music_playing(&ui));
+    open("返回", UI_HOME);
 }
 
 static void display_settings(void)

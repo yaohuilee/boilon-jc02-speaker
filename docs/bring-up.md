@@ -241,3 +241,28 @@ ESP-IDF 5.5.3 正式版和 USB 调试版均编译通过。调试镜像写入样�
 | 重启后重新计时 | 通过机身菜单重启，串口确认回到主菜单。重新进入 Web 配置并登录，运行时间显示 `00:00:07`，确认按本次开机重新计时。 |
 
 烧录和串口记录位于 `build/device-status-flash.log` 和 `build/device-status-serial.log`。
+
+### 2026-11-29 本地音乐播放方式与曲目恢复验收
+
+ESP-IDF 5.5.3 正式版和 USB 调试版均编译通过。主机界面测试覆盖顺序停止、列表回绕、单曲重复、待机续播、播放中换模式，以及按路径从同名文件中定位上次曲目。
+
+用 44.1 kHz 双声道和 32 kHz 单声道短 MP3 在样机验证完整的曲目切换，通过 USB 串口核对曲目索引、播放序号和送入 ES8311 的 PCM 帧数。
+
+| 实机项目 | 结果 |
+| --- | --- |
+| 顺序连播 | 第一首自然播完后自动播放第二首，第二首播完后停止。 |
+| 列表循环 | 从最后一首开始，播完后自动回到第一首并输出 PCM。 |
+| 单曲循环 | 当前曲目自然结束后，以新播放序号重新播放同一首。 |
+| 待机续播 | 设备进入自动待机后继续播放，下一首也在待机画面下正常换曲并开始输出 PCM。 |
+| 菜单重启 | 重启后保留「单曲循环」。进入本地音乐时，焦点定位到重启前最后播放的第二首，等待按键播放。 |
+
+清理了上一轮的 10 首测试曲和本轮两段短样本，恢复测试前的待机时间和播放方式。先写入两首完整的古典录音，随后把用户提供的两首 OGG 转为 44.1 kHz 双声道 MP3 追加到 microSD。新文件均通过 SD 读回校验。刷回常规 USB 调试版并重启后，扫描结果为以下四首，每首均独立启动播放并持续输出至少 2 秒的 PCM，串口未报 MP3 解码错误。
+
+| 扫描结果 | 来源 |
+| --- | --- |
+| 贝多芬《致爱丽丝》 | V Gao 演奏，CC0。[录音来源](https://commons.wikimedia.org/wiki/File:FurElise.ogg) |
+| 肖邦《E 小调前奏曲》Op. 28 No. 4 | Porticodoro / SmartCGArt Media Productions 演奏，CC BY 3.0。[录音来源](https://commons.wikimedia.org/wiki/File:FChopinPreludeOp28n4.OGG) |
+| 《超级马力欧兄弟》Ground Theme | London Music Works，用户提供的 OGG。 |
+| 《集合啦！动物森友会》Welcome Horizons | Nintendo Sound Team，用户提供的 OGG。 |
+
+本地记录位于 `build/music-modes-device-behavior-results.log`、`build/music-add-ogg-transfer-results.log`、`build/music-add-ogg-final-flash.log` 和 `build/music-add-ogg-final-results.log`。

@@ -539,6 +539,10 @@ static void music_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
             snprintf(count, sizeof(count), "%u / %u", ui->focus + 1, catalog->count);
             center(frame, count, 181, 207, 1, MUTED);
         } else if (ui->focus == catalog->count) action = "上键重新扫描";
+        else if (ui->focus < ui_count(ui) - 1) {
+            status = ui_music_mode_label(ui);
+            action = "上键切换";
+        }
     }
     font_line(frame, font, status, 25, 218, 207, ui->music == MUSIC_PLAYING ? MINT : GOLD);
     char help[48];

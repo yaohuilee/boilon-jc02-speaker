@@ -163,6 +163,7 @@ void app_main(void)
     UiDisplayData display = {.battery = -1, .photos = {alpine, calendula, orbit}, .caption_font = caption_font};
     ui_init(&ui, &prefs, monotonic_ms(), esp_random());
     ui.fixed_album_id = fixed_album_id;
+    ui.music_prefs = music_load_prefs();
     if (fixed_album_id) album_rescan();
     uint8_t *album_pixels = heap_caps_malloc(ALBUM_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     static AlbumCatalog photos;
@@ -172,6 +173,8 @@ void app_main(void)
 #endif
     unsigned rendered = 0, persisted = 0, previous_light = 0;
     uint64_t update_net_at = 0, battery_at = 0, next_frame_at = 0;
+    unsigned music_prefs_seen = 0, music_prefs_saved = 0;
+    uint64_t save_music_at = 0;
     time_t previous_clock = -1;
     bool last_eyes_animated = false, voice_open = false;
     AlarmClock alarm_clock = {0};
@@ -238,6 +241,18 @@ void app_main(void)
             esp_err_t saved = save_prefs(&ui.prefs, ui.fixed_album_id);
             if (saved != ESP_OK) ESP_LOGW(TAG, "Could not save settings: %s", esp_err_to_name(saved));
             persisted = ui.prefs_revision;
+        }
+        if (music_prefs_seen != ui.music_prefs_revision) {
+            music_prefs_seen = ui.music_prefs_revision;
+            save_music_at = now + 2000;
+        }
+        if (music_prefs_seen != music_prefs_saved && (now >= save_music_at || ui.power != UI_NO_POWER_CHANGE)) {
+            const esp_err_t saved = music_save_prefs(ui.music_prefs);
+            if (saved == ESP_OK) music_prefs_saved = music_prefs_seen;
+            else {
+                ESP_LOGW(TAG, "Could not save music settings: %s", esp_err_to_name(saved));
+                save_music_at = now + 15000;
+            }
         }
         if (ui.power != UI_NO_POWER_CHANGE) {
             chime_prompt_settings(0);

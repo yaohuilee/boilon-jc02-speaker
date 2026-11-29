@@ -7,6 +7,8 @@
 #include "sdkconfig.h"
 
 esp_err_t music_init(void);
+MusicPrefs music_load_prefs(void);
+esp_err_t music_save_prefs(MusicPrefs prefs);
 // Session zero closes the card. A negative track stops playback but leaves the catalog open.
 void music_request(uint32_t session, uint32_t epoch, int track, unsigned volume);
 unsigned music_catalog(uint32_t session, unsigned known, MusicCatalog *catalog);

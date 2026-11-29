@@ -55,6 +55,7 @@ void ui_album_update(Ui *ui, const AlbumCatalog *catalog)
 static const unsigned standby_seconds[] = {15, 30, 60, 120, 300, 0};
 static const char *const layout_labels[] = {"四宫格", "九宫格", "跑马灯"};
 static const char *const chime_labels[] = {"关闭", "语音报时", "江汉关钟声"};
+static const char *const music_modes[MUSIC_MODE_COUNT] = {"顺序播放", "列表循环", "单曲循环"};
 static const char *const titles[UI_SCREEN_COUNT] = {
     [UI_HOME] = "主菜单", [UI_SETTINGS] = "系统设置", [UI_RADIO] = "收音机",
     [UI_LOCAL] = "本地音乐", [UI_AI] = "小智 AI", [UI_GALLERY] = "相册",
@@ -161,7 +162,8 @@ unsigned ui_count(const Ui *ui)
     case UI_HOME: return ARRAY_COUNT(home);
     case UI_SETTINGS: return ARRAY_COUNT(settings);
     case UI_RADIO: return ui->radio_catalog->count + 1;
-    case UI_LOCAL: return ui->music_catalog ? ui->music_catalog->count + 2 : 1;
+    case UI_LOCAL:
+        return !ui->music_catalog ? 1 : !ui->music_catalog->count ? 2 : ui->music_catalog->count + 3;
     case UI_STANDBY_SETTINGS: case UI_CHIME: return 3;
     case UI_ALARMS: {
         unsigned count = 2;
@@ -207,6 +209,7 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
                 return (UiChoice){ui->music_catalog->titles[index], NULL, ICON_MUSIC, UI_LOCAL};
             }
             if (index == ui->music_catalog->count) return (UiChoice){.label = "重新扫描", .target = UI_LOCAL};
+            if (index < ui_count(ui) - 1) return (UiChoice){"播放方式", NULL, ICON_SETTINGS, UI_LOCAL};
         }
         return back;
     case UI_STANDBY_SETTINGS:
@@ -451,6 +454,11 @@ bool ui_music_playing(const Ui *ui)
     return ui->music == MUSIC_STARTING || ui->music == MUSIC_PLAYING;
 }
 
+const char *ui_music_mode_label(const Ui *ui)
+{
+    return music_modes[ui->music_prefs.mode];
+}
+
 static void scan_music(Ui *ui)
 {
     if (++ui->music_session == 0) ++ui->music_session;
@@ -496,17 +504,51 @@ void ui_music_catalog(Ui *ui, const MusicCatalog *catalog)
 {
     const bool first = ui->music_catalog == NULL;
     ui->music_catalog = catalog;
-    const unsigned last = catalog->count + 1;
+    const unsigned last = catalog->count ? catalog->count + 2 : 1;
+    unsigned initial = 0;
+    if (first && ui->music_prefs.last_track_id) {
+        for (unsigned i = 0; i < catalog->count; ++i) {
+            if (catalog->ids[i] != ui->music_prefs.last_track_id) continue;
+            initial = i;
+            break;
+        }
+    }
     if (ui->screen == UI_LOCAL) {
-        if (first || ui->focus > last) ui->focus = 0;
+        if (first || ui->focus > last) ui->focus = initial;
         ui->carousel_step = 0;
-    } else if (ui_music_page(ui) && (first || ui->return_focus > last)) ui->return_focus = 0;
+    } else if (ui_music_page(ui) && (first || ui->return_focus > last)) ui->return_focus = initial;
     ++ui->draw_revision;
 }
 
 void ui_music_feedback(Ui *ui, MusicPlayback state)
 {
     if (!ui_music_playing(ui) || state == ui->music) return;
+    const unsigned count = ui->music_catalog ? ui->music_catalog->count : 0;
+    if ((state == MUSIC_PLAYING || state == MUSIC_FINISHED) && ui->music_track < count) {
+        const uint32_t id = ui->music_catalog->ids[ui->music_track];
+        if (id && id != ui->music_prefs.last_track_id) {
+            ui->music_prefs.last_track_id = id;
+            ++ui->music_prefs_revision;
+        }
+    }
+    if (state == MUSIC_FINISHED) {
+        state = MUSIC_STOPPED;
+        unsigned next = ui->music_prefs.mode == MUSIC_LOOP_ONE ? ui->music_track : ui->music_track + 1;
+        if (next == count && ui->music_prefs.mode == MUSIC_LOOP_LIST) next = 0;
+        if (next < count) {
+            if (ui->screen == UI_LOCAL) {
+                if (ui->focus == ui->music_track) {
+                    ui->focus = next;
+                    ui->carousel_step = 0;
+                }
+            } else if (ui_music_page(ui) && ui->return_focus == ui->music_track) {
+                ui->return_focus = next;
+            }
+            ui->music_track = next;
+            ++ui->music_epoch;
+            state = MUSIC_STARTING;
+        }
+    }
     ui->music = state;
     ++ui->draw_revision;
 }
@@ -581,6 +623,10 @@ static void activate_menu(Ui *ui)
             show(ui, UI_HOME, 1);
         } else if (ui->focus == ui->music_catalog->count) {
             scan_music(ui);
+        } else if (ui->focus > ui->music_catalog->count) {
+            ui->music_prefs.mode = (ui->music_prefs.mode + 1) % MUSIC_MODE_COUNT;
+            ++ui->music_prefs_revision;
+            ++ui->draw_revision;
         } else {
             const bool stop = ui_music_playing(ui) && ui->music_track == ui->focus;
             ui->music = stop ? MUSIC_STOPPED : MUSIC_STARTING;
