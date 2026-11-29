@@ -1,5 +1,6 @@
 #include "radio.h"
 
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 
 #include "audio.h"
 #include "esp_aac_dec.h"
+#include "esp_crt_bundle.h"
 #include "esp_audio_simple_dec.h"
 #include "esp_audio_simple_dec_default.h"
 #include "esp_heap_caps.h"
@@ -16,15 +18,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "radio_hls.h"
 
 enum { SEGMENT_CAPACITY = 512 * 1024, BUFFER_COUNT = 3, PCM_CAPACITY = 16384 };
-enum { PLAY_BIT = 1, STATION_SHIFT = 1, STATION_MASK = 3, EPOCH_SHIFT = 3, STATUS_BITS = 3 };
-_Static_assert(UI_STATION_COUNT <= STATION_MASK + 1, "Radio requests reserve two station bits");
-static const char *const station_sources[UI_STATION_COUNT] = {
-    [STATION_ECONOMY] = "http://ngcdn002.cnr.cn/live/jjzs/",
-    [STATION_CHINA] = "http://ngcdn001.cnr.cn/live/zgzs/",
-    [STATION_MUSIC] = "http://ngcdn002.cnr.cn/live/yyzs/",
-};
+enum { PLAY_BIT = 1, STATUS_BITS = 3, EPOCH_MASK = UINT32_MAX >> STATUS_BITS };
+static portMUX_TYPE request_lock = portMUX_INITIALIZER_UNLOCKED;
+static RadioStation requested_station;
+static char *live_playlist;
 static const char *const TAG = "jc02-radio";
 static QueueHandle_t free_segments, ready_segments;
 static TaskHandle_t fetch_worker;
@@ -44,22 +44,31 @@ static bool active(uint32_t request)
     return (request & PLAY_BIT) && atomic_load(&requested) == request;
 }
 
-static UiStation station_of(uint32_t request)
+static bool station_for(uint32_t request, RadioStation *station)
 {
-    return (UiStation)((request >> STATION_SHIFT) & STATION_MASK);
+    portENTER_CRITICAL(&request_lock);
+    const bool current = active(request);
+    if (current) *station = requested_station;
+    portEXIT_CRITICAL(&request_lock);
+    return current;
 }
 
 static void publish(uint32_t request, UiRadio state)
 {
-    if (active(request)) atomic_store(&output_state, ((request >> EPOCH_SHIFT) << STATUS_BITS) | state);
+    if (active(request)) atomic_store(&output_state, ((request >> 1) << STATUS_BITS) | state);
 }
 
-void radio_request(uint32_t epoch, UiStation station, bool play, unsigned volume)
+void radio_request(uint32_t epoch, const RadioStation *station, bool play, unsigned volume)
 {
-    if (!initialized || (unsigned)station >= UI_STATION_COUNT) return;
+    if (!initialized) return;
     atomic_store(&level, volume);
-    const uint32_t next = (epoch << EPOCH_SHIFT) | ((uint32_t)station << STATION_SHIFT) | (play ? PLAY_BIT : 0);
-    if (atomic_exchange(&requested, next) != next) xTaskNotifyGive(fetch_worker);
+    const uint32_t next = ((epoch & EPOCH_MASK) << 1) | (play && station ? PLAY_BIT : 0);
+    if (atomic_load(&requested) == next) return;
+    portENTER_CRITICAL(&request_lock);
+    if (next & PLAY_BIT) requested_station = *station;
+    atomic_store(&requested, next);
+    portEXIT_CRITICAL(&request_lock);
+    xTaskNotifyGive(fetch_worker);
 }
 
 UiRadio radio_feedback(uint32_t epoch)
@@ -67,13 +76,14 @@ UiRadio radio_feedback(uint32_t epoch)
     if (!initialized) return RADIO_FAILED;
     uint32_t feedback = atomic_load(&output_state);
     const uint32_t state_mask = (1u << STATUS_BITS) - 1;
-    return (feedback >> STATUS_BITS) == (epoch & (UINT32_MAX >> EPOCH_SHIFT))
+    return (feedback >> STATUS_BITS) == (epoch & EPOCH_MASK)
            ? (UiRadio)(feedback & state_mask) : RADIO_CONNECTING;
 }
 
-static int fetch(const char *url, uint8_t *buffer, int capacity, uint32_t request)
+static int fetch(const char *url, uint8_t *buffer, int capacity, uint32_t request, bool prefix)
 {
-    const esp_http_client_config_t config = {.url = url, .timeout_ms = 4000, .buffer_size = 4096};
+    const esp_http_client_config_t config = {.url = url, .timeout_ms = request ? 4000 : 1800,
+                                              .buffer_size = 4096, .crt_bundle_attach = esp_crt_bundle_attach};
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) return -1;
     int size = -1;
@@ -81,41 +91,51 @@ static int fetch(const char *url, uint8_t *buffer, int capacity, uint32_t reques
         esp_http_client_fetch_headers(client);
         if (esp_http_client_get_status_code(client) == 200) {
             int count = 0;
-            const int64_t deadline = esp_timer_get_time() + 12000000;
-            while (count < capacity && active(request) && esp_timer_get_time() < deadline) {
+            const int64_t deadline = esp_timer_get_time() + (request ? 12000000 : 2200000);
+            while (count < capacity && (!request || active(request)) && esp_timer_get_time() < deadline) {
                 if (count > 0 && esp_http_client_is_complete_data_received(client)) break;
                 int bytes = esp_http_client_read(client, (char *)buffer + count, capacity - count);
                 if (bytes <= 0) break;
                 count += bytes;
             }
-            if (count && esp_http_client_is_complete_data_received(client)) size = count;
-        } else if (active(request)) {
-            ESP_LOGW(TAG, "%s HTTP status %d", ui_stations[station_of(request)], esp_http_client_get_status_code(client));
+            if (count && (prefix || esp_http_client_is_complete_data_received(client))) size = count;
+        } else if (request && active(request)) {
+            ESP_LOGW(TAG, "Live HTTP status %d", esp_http_client_get_status_code(client));
         }
     }
     esp_http_client_cleanup(client);
     return size;
 }
 
-static bool playlist_range(char *playlist, unsigned long *first, unsigned long *last)
+RadioProbe radio_probe(const char *url)
 {
-    bool found = false;
-    char *save;
-    for (char *line = strtok_r(playlist, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
-        if (*line < '0' || *line > '9') continue;
-        char *end;
-        unsigned long sequence = strtoul(line, &end, 10);
-        if (strcmp(end, ".ts")) continue;
-        if (!found) *first = sequence;
-        *last = sequence;
-        found = true;
+    if (!radio_url_valid(url)) return RADIO_PROBE_UNSUPPORTED;
+    char *buffer = malloc(RADIO_HLS_BYTES);
+    if (!buffer) return RADIO_PROBE_UNREACHABLE;
+    RadioProbe result = RADIO_PROBE_UNREACHABLE;
+    const int size = fetch(url, (uint8_t *)buffer, RADIO_HLS_BYTES - 1, 0, true);
+    if (size > 0) {
+        RadioHlsPlaylist playlist;
+        char segment[RADIO_URL_BYTES];
+        buffer[size] = 0;
+        if (size == RADIO_HLS_BYTES - 1 || !radio_hls_parse(buffer, &playlist) ||
+            !radio_hls_url(url, playlist.uris[playlist.count - 1], segment)) {
+            result = RADIO_PROBE_UNSUPPORTED;
+        } else {
+            const int received = fetch(segment, (uint8_t *)buffer, 188 * 3, 0, true);
+            if (received > 0) {
+                result = received >= 188 * 2 + 1 && buffer[0] == 0x47 && buffer[188] == 0x47 &&
+                         buffer[188 * 2] == 0x47 ? RADIO_PROBE_OK : RADIO_PROBE_UNSUPPORTED;
+            }
+        }
     }
-    return found && *first <= *last;
+    free(buffer);
+    return result;
 }
 
 static void fetch_live(void *arg)
 {
-    char playlist[2048];
+    RadioStation station;
     unsigned long next = 0;
     uint32_t previous = 0;
     unsigned failures = 0;
@@ -126,27 +146,29 @@ static void fetch_live(void *arg)
             continue;
         }
         if (request != previous) {
-            next = 0;
+            if (!station_for(request, &station)) continue;
+            next = ULONG_MAX;
             failures = 0;
             previous = request;
         }
-        const UiStation station = station_of(request);
-        const char *base = station_sources[station];
-        char url[100];
-        snprintf(url, sizeof(url), "%sindex.m3u8", base);
+        RadioHlsPlaylist playlist;
+        char url[RADIO_URL_BYTES];
         bool failed = false;
-        int size = fetch(url, (uint8_t *)playlist, sizeof(playlist) - 1, request);
-        unsigned long first = 0, last = 0;
-        if (size > 0) playlist[size] = 0;
-        if (size <= 0 || !playlist_range(playlist, &first, &last)) {
+        const int size = fetch(station.url, (uint8_t *)live_playlist, RADIO_HLS_BYTES - 1, request, false);
+        if (size > 0) live_playlist[size] = 0;
+        if (size <= 0 || !radio_hls_parse(live_playlist, &playlist)) {
             failed = true;
         } else {
-            if (next < first || next > last + 1) next = last > first ? last - 1 : first;
-            while (next <= last && active(request)) {
+            const unsigned long end = playlist.first + playlist.count;
+            if (next < playlist.first || next > end) next = playlist.count > 1 ? end - 2 : end - 1;
+            while (next < end && active(request)) {
+                if (!radio_hls_url(station.url, playlist.uris[next - playlist.first], url)) {
+                    failed = true;
+                    break;
+                }
                 Segment segment;
                 if (xQueueReceive(free_segments, &segment, pdMS_TO_TICKS(100)) != pdTRUE) continue;
-                snprintf(url, sizeof(url), "%s%lu.ts", base, next);
-                int bytes = active(request) ? fetch(url, segment.data, SEGMENT_CAPACITY, request) : -1;
+                int bytes = active(request) ? fetch(url, segment.data, SEGMENT_CAPACITY, request, false) : -1;
                 if (bytes <= 0 || !active(request)) {
                     xQueueSend(free_segments, &segment, 0);
                     failed = true;
@@ -161,13 +183,13 @@ static void fetch_live(void *arg)
         if (active(request)) {
             failures = failed ? failures + 1 : 0;
             atomic_store(&failed_fetch, failures >= 3 ? request : 0);
-            if (failures == 3) ESP_LOGW(TAG, "%s source temporarily unavailable; retrying", ui_stations[station]);
+            if (failures == 3) ESP_LOGW(TAG, "%s source temporarily unavailable; retrying", station.name);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(failures >= 3 ? 2500 : 750));
         }
     }
 }
 
-static size_t play_segment(Segment segment)
+static size_t play_segment(Segment segment, const char *name)
 {
     esp_audio_simple_dec_cfg_t config = {.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_TS};
     esp_audio_simple_dec_handle_t decoder;
@@ -196,7 +218,7 @@ static size_t play_segment(Segment segment)
             if (!played) {
                 publish(segment.request, RADIO_ONLINE);
                 ESP_LOGI(TAG, "%s TS #%lu started, 48 kHz stereo, volume %u%%",
-                         ui_stations[station_of(segment.request)], segment.sequence, volume);
+                         name, segment.sequence, volume);
             }
             played += out.decoded_size;
         }
@@ -211,6 +233,7 @@ static void output_live(void *arg)
 {
     bool hardware_failed = false, opened = false, heard = false;
     uint32_t session = 0;
+    RadioStation station = {0};
     int64_t last_pcm = 0;
     for (;;) {
         Segment segment;
@@ -219,10 +242,11 @@ static void output_live(void *arg)
         if (request != session) {
             if (opened) {
                 board_audio_stop(BOARD_AUDIO_RADIO);
-                ESP_LOGI(TAG, "%s live output stopped", ui_stations[station_of(session)]);
+                ESP_LOGI(TAG, "%s live output stopped", station.name);
             }
             hardware_failed = opened = heard = false;
             session = request;
+            if (!station_for(session, &station)) station.name[0] = 0;
         }
         if (!have_segment) {
             if (hardware_failed || atomic_load(&failed_fetch) == session) publish(session, RADIO_FAILED);
@@ -237,12 +261,12 @@ static void output_live(void *arg)
                 if (hardware_failed) ESP_LOGW(TAG, "Audio start failed: %s", esp_err_to_name(result));
             }
             if (opened) {
-                size_t bytes = play_segment(segment);
+                size_t bytes = play_segment(segment, station.name);
                 if (bytes) {
                     heard = true;
                     last_pcm = esp_timer_get_time();
                     ESP_LOGI(TAG, "%s TS #%lu: %u PCM bytes at 48 kHz stereo",
-                             ui_stations[station_of(session)], segment.sequence, (unsigned)bytes);
+                             station.name, segment.sequence, (unsigned)bytes);
                 } else publish(session, RADIO_FAILED);
             } else if (hardware_failed) publish(session, RADIO_FAILED);
         }
@@ -258,7 +282,8 @@ esp_err_t radio_init(void)
     free_segments = xQueueCreate(BUFFER_COUNT, sizeof(Segment));
     ready_segments = xQueueCreate(BUFFER_COUNT, sizeof(Segment));
     pcm = malloc(PCM_CAPACITY);
-    if (!free_segments || !ready_segments || !pcm) goto failed;
+    live_playlist = heap_caps_malloc(RADIO_HLS_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!free_segments || !ready_segments || !pcm || !live_playlist) goto failed;
     for (unsigned i = 0; i < BUFFER_COUNT; ++i) {
         buffers[i].data = heap_caps_malloc(SEGMENT_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!buffers[i].data) goto failed;
@@ -275,5 +300,6 @@ failed:
     if (ready_segments) vQueueDelete(ready_segments);
     for (unsigned i = 0; i < BUFFER_COUNT; ++i) free(buffers[i].data);
     free(pcm);
+    free(live_playlist);
     return ESP_ERR_NO_MEM;
 }

@@ -4,6 +4,8 @@
 #include <string.h>
 
 #include "alarm_store.h"
+#include "network.h"
+#include "radio_store.h"
 
 extern const char css_start[] asm("_binary_config_css_start");
 extern const char css_end[] asm("_binary_config_css_end");
@@ -41,8 +43,12 @@ esp_err_t web_ui_start(httpd_req_t *request, WebUiPage page, const char *title)
     if (chunk(request, page == WEB_UI_ALBUM
         ? "<a href=/album aria-current=page>"
         : "<a href=/album>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, "<span class='nav-icon icon-photo' aria-hidden=true></span>相册</a>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, page == WEB_UI_RADIO
+        ? "<a href=/radio aria-current=page>"
+        : "<a href=/radio>") != ESP_OK) return ESP_FAIL;
     return chunk(request,
-        "<span class='nav-icon icon-photo' aria-hidden=true></span>相册</a></nav></aside>"
+        "<span class='nav-icon icon-radio' aria-hidden=true></span>电台</a></nav></aside>"
         "<div class=workspace><header class=topbar><span>设备配置</span>"
         "<span class=connection><i aria-hidden=true></i>局域网连接</span></header>"
         "<main class=content id=main>");
@@ -131,15 +137,32 @@ static esp_err_t day_fields(httpd_req_t *request, unsigned days)
     return ESP_OK;
 }
 
+static void repeat_summary(char out[64], unsigned days)
+{
+    if (days == ALARM_DAILY) strcpy(out, "每天");
+    else if (days == 0x1f) strcpy(out, "周一至周五");
+    else if (days == 0x60) strcpy(out, "周末");
+    else {
+        out[0] = 0;
+        for (unsigned day = 0; day < 7; ++day) {
+            if (!(days & (1u << day))) continue;
+            if (out[0]) strcat(out, "、");
+            strcat(out, "周");
+            strcat(out, day_labels[day]);
+        }
+    }
+}
+
 static esp_err_t rule_start(httpd_req_t *request, bool prompt, unsigned slot, unsigned rev,
-                            bool exists, bool enabled, const char *name, const char *time)
+                            bool exists, bool enabled, const char *name, const char *time, const char *schedule)
 {
     char line[1024];
     if (exists) {
         snprintf(line, sizeof(line),
             "<details class=rule><summary><span class=rule-time>%s</span>"
-            "<span class=rule-name>%s</span><span class='tag%s'>%s</span></summary>",
-            time, name, enabled ? " enabled" : "", enabled ? "已启用" : "已停用");
+            "<span class=rule-description><span class=rule-name>%s</span><span class=rule-schedule>%s</span></span>"
+            "<span class='tag%s'>%s</span></summary>",
+            time, name, schedule, enabled ? " enabled" : "", enabled ? "已启用" : "已停用");
     } else {
         snprintf(line, sizeof(line),
             "<details class='rule new-rule' id=new-%s><summary><span class='btn primary'>＋ %s</span></summary>",
@@ -166,12 +189,14 @@ static esp_err_t rule_end(httpd_req_t *request, bool exists, unsigned days, cons
 
 static esp_err_t alarm_form(httpd_req_t *request, const Alarm *alarm, unsigned slot, unsigned revision)
 {
-    char name[(ALARM_NAME_BYTES - 1) * 6 + 1], line[900], date[11], time[12];
+    char name[(ALARM_NAME_BYTES - 1) * 6 + 1], line[900], date[11], time[12], schedule[64];
     const bool exists = alarm_exists(alarm);
     escape_name(name, alarm->name);
     alarm_date_format(alarm->date, date);
     snprintf(time, sizeof(time), "%02u:%02u", exists ? alarm->hour : 7u, exists ? alarm->minute : 30u);
-    if (rule_start(request, false, slot, revision, exists, alarm->enabled, name, time) != ESP_OK) return ESP_FAIL;
+    if (alarm->date) snprintf(schedule, sizeof(schedule), "%s · 单次", date);
+    else repeat_summary(schedule, alarm->days);
+    if (rule_start(request, false, slot, revision, exists, alarm->enabled, name, time, schedule) != ESP_OK) return ESP_FAIL;
     snprintf(line, sizeof(line),
              "<div class=fields><label class=field>名称<input name=name value=\"%s\" maxlength=32 data-max-bytes=32 required></label>"
              "<label class=field>响铃时间<input type=time name=time value='%s' required></label>"
@@ -184,12 +209,20 @@ static esp_err_t alarm_form(httpd_req_t *request, const Alarm *alarm, unsigned s
 
 static esp_err_t prompt_form(httpd_req_t *request, const Prompt *prompt, unsigned slot, unsigned revision)
 {
-    char escaped[(PROMPT_TEXT_BYTES - 1) * 6 + 1], line[900], time[12];
+    char escaped[(PROMPT_TEXT_BYTES - 1) * 6 + 1], line[900], time[12], repeat[64], schedule[128];
     const bool exists = prompt->days != 0;
     const unsigned start = exists ? prompt->start : 9 * 60;
     snprintf(time, sizeof(time), "%02u:%02u", start / 60, start % 60);
     escape_name(escaped, prompt->text);
-    if (rule_start(request, true, slot, revision, exists, prompt->enabled, escaped, time) != ESP_OK ||
+    repeat_summary(repeat, prompt->days);
+    if (prompt->interval) {
+        snprintf(schedule, sizeof(schedule), "%s · 至%s%02u:%02u · 每 %u 分钟", repeat,
+                 prompt->end < start ? "次日 " : " ", (unsigned)prompt->end / 60,
+                 (unsigned)prompt->end % 60, (unsigned)prompt->interval);
+    } else {
+        snprintf(schedule, sizeof(schedule), "%s · 开始时播报一次", repeat);
+    }
+    if (rule_start(request, true, slot, revision, exists, prompt->enabled, escaped, time, schedule) != ESP_OK ||
         chunk(request, "<label class=field>提示文字<textarea name=name rows=3 maxlength=96 data-max-bytes=96 "
               "required dir=auto>") != ESP_OK) return ESP_FAIL;
     if (*escaped && chunk(request, escaped) != ESP_OK) return ESP_FAIL;
@@ -203,6 +236,33 @@ static esp_err_t prompt_form(httpd_req_t *request, const Prompt *prompt, unsigne
              !exists || prompt->enabled ? " checked" : "");
     if (chunk(request, line) != ESP_OK) return ESP_FAIL;
     return rule_end(request, exists, exists ? prompt->days : ALARM_DAILY, "重复星期");
+}
+
+static esp_err_t section_status(httpd_req_t *request, bool enabled, bool time_valid, bool current, time_t next)
+{
+    const char *occurrence = "无排期";
+    char display[48];
+    if (!enabled) occurrence = "总开关已关闭";
+    else if (!time_valid) occurrence = "等待对时";
+    else if (!current) occurrence = "排期更新中";
+    else if (next) {
+        const time_t local = next + 8 * 3600;
+        struct tm fields;
+#ifdef _WIN32
+        const bool formatted = gmtime_s(&fields, &local) == 0;
+#else
+        const bool formatted = gmtime_r(&local, &fields) != NULL;
+#endif
+        if (formatted && strftime(display, sizeof(display), "%Y-%m-%d %H:%M", &fields)) occurrence = display;
+    }
+    char line[640];
+    snprintf(line, sizeof(line),
+             "<dl class=reminder-status><div><dt>机身总开关</dt><dd><span class='tag%s'>%s</span></dd></div>"
+             "<div><dt>对时状态</dt><dd><span class='tag%s'>%s</span></dd></div>"
+             "<div><dt>下一次触发</dt><dd class=status-time>%s</dd></div></dl>",
+             enabled ? " enabled" : "", enabled ? "已开启" : "已关闭",
+             time_valid ? " enabled" : "", time_valid ? "时间有效" : "等待对时", occurrence);
+    return chunk(request, line);
 }
 
 static esp_err_t section_heading(httpd_req_t *request, bool prompt, unsigned count, unsigned limit, const char *feedback)
@@ -231,11 +291,12 @@ esp_err_t web_ui_rules(httpd_req_t *request)
     for (unsigned slot = 0; slot < ALARM_LIMIT; ++slot) alarms_used += alarm_exists(&list.slots[slot]);
     for (unsigned slot = 0; slot < PROMPT_LIMIT; ++slot) prompts_used += prompts.slots[slot].days != 0;
 
+    const WebReminderStatus status = network_reminder_status(revision, prompts_revision);
     if (web_ui_start(request, WEB_UI_RULES, "定时提醒") != ESP_OK ||
         chunk(request, "<div class=page-head><div><h1>定时提醒</h1>"
               "<p class=muted>设置音箱的闹钟和离线语音提示。</p></div>"
               "<span class=tag>北京时间</span></div>"
-              "<div class='notice info'>请在音箱「系统设置」打开对应的总开关。</div>") != ESP_OK) return ESP_FAIL;
+              "<div class='notice info'>总开关在音箱「系统设置」中调整。刷新页面可查看最新状态。</div>") != ESP_OK) return ESP_FAIL;
     char query[32];
     const char *alarm_feedback = NULL, *prompt_feedback = NULL;
     if (httpd_req_get_url_query_str(request, query, sizeof(query)) == ESP_OK) {
@@ -245,6 +306,8 @@ esp_err_t web_ui_rules(httpd_req_t *request)
         else if (!strcmp(query, "result=prompt-deleted")) prompt_feedback = "语音提示已删除。";
     }
     if (section_heading(request, false, alarms_used, ALARM_LIMIT, alarm_feedback) != ESP_OK ||
+        section_status(request, status.alarms_enabled, status.time_valid,
+                       status.alarm_revision == revision, status.next_alarm) != ESP_OK ||
         (!alarms_used && chunk(request, "<p class=empty>还没有闹钟。</p>") != ESP_OK)) return ESP_FAIL;
     unsigned free_slot = ALARM_LIMIT;
     for (unsigned slot = 0; slot < ALARM_LIMIT; ++slot) {
@@ -253,7 +316,10 @@ esp_err_t web_ui_rules(httpd_req_t *request)
         } else if (free_slot == ALARM_LIMIT) free_slot = slot;
     }
     if (free_slot < ALARM_LIMIT && alarm_form(request, &list.slots[free_slot], free_slot, revision) != ESP_OK) return ESP_FAIL;
-    if (chunk(request, "</section>") != ESP_OK || section_heading(request, true, prompts_used, PROMPT_LIMIT, prompt_feedback) != ESP_OK ||
+    if (chunk(request, "</section>") != ESP_OK ||
+        section_heading(request, true, prompts_used, PROMPT_LIMIT, prompt_feedback) != ESP_OK ||
+        section_status(request, status.prompts_enabled, status.time_valid,
+                       status.prompt_revision == prompts_revision, status.next_prompt) != ESP_OK ||
         (!prompts_used && chunk(request, "<p class=empty>还没有语音提示。</p>") != ESP_OK)) return ESP_FAIL;
 
     free_slot = PROMPT_LIMIT;
@@ -264,5 +330,91 @@ esp_err_t web_ui_rules(httpd_req_t *request)
     }
     if (free_slot < PROMPT_LIMIT && prompt_form(request, &prompts.slots[free_slot], free_slot, prompts_revision) != ESP_OK) return ESP_FAIL;
     if (chunk(request, "</section></main></div>") != ESP_OK) return ESP_FAIL;
+    return web_ui_end(request);
+}
+
+static esp_err_t station_form(httpd_req_t *request, const RadioCatalog *catalog, unsigned revision, unsigned slot)
+{
+    const bool exists = slot < catalog->count;
+    const RadioStation *station = &catalog->stations[slot];
+    char name[(RADIO_NAME_BYTES - 1) * 6 + 1] = "";
+    char url[(RADIO_URL_BYTES - 1) * 6 + 1] = "";
+    if (exists) {
+        escape_name(name, station->name);
+        escape_name(url, station->url);
+    }
+    char line[512];
+    if (exists) {
+        snprintf(line, sizeof(line),
+                 "<details class='rule station-rule'><summary><span class=rule-time>%02u</span>"
+                 "<span class=rule-description><span class=rule-name>%s</span><span class=rule-schedule>",
+                 slot + 1, name);
+        if (chunk(request, line) != ESP_OK || chunk(request, url) != ESP_OK ||
+            chunk(request, "</span></span></summary>") != ESP_OK) return ESP_FAIL;
+    } else if (chunk(request, "<details class='rule new-rule' id=new-station><summary>"
+                       "<span class='btn primary'>＋ 新增电台</span></summary>") != ESP_OK) return ESP_FAIL;
+    snprintf(line, sizeof(line),
+             "<form method=post action=/radio class=editor data-bytes data-station>"
+             "<input type=hidden name=slot value=%u><input type=hidden name=rev value=%u>"
+             "<label class=field>电台名称<input name=name value=\"%s\" maxlength=32 data-max-bytes=32 required></label>",
+             slot, revision, name);
+    if (chunk(request, line) != ESP_OK ||
+        chunk(request, "<label class=field>直播地址<input type=url name=url maxlength=256 required value=\"") != ESP_OK ||
+        (*url && chunk(request, url) != ESP_OK) ||
+        chunk(request, "\"></label><div class=actions>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, exists
+        ? "<button class='btn primary' name=action value=save>保存修改</button>"
+        : "<button class='btn primary' name=action value=save>添加电台</button>") != ESP_OK ||
+        chunk(request, "<button type=button class=btn data-probe disabled>测试地址</button>") != ESP_OK) return ESP_FAIL;
+    if (exists) {
+        if (chunk(request, slot ? "<button class=btn name=action value=up formnovalidate>上移</button>"
+                                : "<button class=btn disabled>上移</button>") != ESP_OK ||
+            chunk(request, slot + 1 < catalog->count ? "<button class=btn name=action value=down formnovalidate>下移</button>"
+                                                     : "<button class=btn disabled>下移</button>") != ESP_OK ||
+            chunk(request, "<button class='btn danger' name=action value=delete formnovalidate disabled>删除</button>") != ESP_OK) {
+            return ESP_FAIL;
+        }
+    }
+    return chunk(request, "</div><p class=notice role=status data-probe-status hidden></p></form></details>");
+}
+
+esp_err_t web_ui_radio(httpd_req_t *request)
+{
+    RadioCatalog catalog;
+    const unsigned revision = radio_store_read(&catalog, 0);
+    if (web_ui_start(request, WEB_UI_RADIO, "电台管理") != ESP_OK ||
+        chunk(request, "<div class=page-head><div><h1>电台管理</h1>"
+                       "<p class=muted>按此列表的顺序在音箱上选台。</p></div></div>"
+                       "<section class=panel><div class=panel-head><div><h2>电台列表</h2>"
+                       "<p class=muted>使用 HTTP(S) 的 HLS 直播媒体列表，音频需为 MPEG-TS 内的 48 kHz 双声道 AAC。</p>"
+                       "</div><span class=quota>") != ESP_OK) return ESP_FAIL;
+    char line[256];
+    snprintf(line, sizeof(line), "%u / %u 台</span></div>", catalog.count, RADIO_STATION_LIMIT);
+    if (chunk(request, line) != ESP_OK) return ESP_FAIL;
+    char query[32];
+    const char *feedback = NULL;
+    if (httpd_req_get_url_query_str(request, query, sizeof(query)) == ESP_OK) {
+        if (!strcmp(query, "result=saved")) feedback = "电台已保存。";
+        else if (!strcmp(query, "result=deleted")) feedback = "电台已删除。";
+        else if (!strcmp(query, "result=moved")) feedback = "电台顺序已更新。";
+        else if (!strcmp(query, "result=restored")) feedback = "已恢复三个默认电台。";
+    }
+    if (feedback && (chunk(request, "<p class='notice success' role=status>") != ESP_OK ||
+                     chunk(request, feedback) != ESP_OK || chunk(request, "</p>") != ESP_OK)) return ESP_FAIL;
+    if (!catalog.count && chunk(request, "<p class=empty>还没有电台，可以新增或恢复默认。</p>") != ESP_OK) {
+        return ESP_FAIL;
+    }
+    for (unsigned slot = 0; slot < catalog.count; ++slot) {
+        if (station_form(request, &catalog, revision, slot) != ESP_OK) return ESP_FAIL;
+    }
+    if (catalog.count < RADIO_STATION_LIMIT && station_form(request, &catalog, revision, catalog.count) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    snprintf(line, sizeof(line),
+             "<form class=station-restore method=post action=/radio data-bytes data-station>"
+             "<input type=hidden name=rev value=%u>"
+             "<button class=btn name=action value=restore disabled>恢复默认电台</button></form>"
+             "</section></main></div>", revision);
+    if (chunk(request, line) != ESP_OK) return ESP_FAIL;
     return web_ui_end(request);
 }

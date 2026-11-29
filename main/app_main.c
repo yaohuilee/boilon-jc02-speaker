@@ -23,6 +23,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "radio.h"
+#include "radio_store.h"
 #include "render.h"
 #include "ui.h"
 #include "voice/device_tools.h"
@@ -133,6 +134,7 @@ void app_main(void)
     esp_err_t net_status = network_init();
     if (net_status != ESP_OK) ESP_LOGW(TAG, "Network unavailable: %s", esp_err_to_name(net_status));
     board_audio_init();
+    ESP_ERROR_CHECK_WITHOUT_ABORT(radio_store_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(radio_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(sd_card_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(music_init());
@@ -168,6 +170,8 @@ void app_main(void)
     static AlarmList alarms;
     static PromptList prompts;
     static MusicCatalog tracks;
+    static RadioCatalog stations;
+    unsigned station_revision = 0;
     unsigned catalog_revision = 0;
     unsigned alarm_revision = 0, prompt_revision = 0, prompt_generation = 0;
     time_t reminder_minute = -1;
@@ -280,8 +284,19 @@ void app_main(void)
         }
         ui_reminder_next(&ui, snooze_at && (!next_alarm.at || snooze_at < next_alarm.at)
                              ? (AlarmOccurrence){.at = snooze_at} : next_alarm, next_prompt);
+        network_publish_reminders(&(WebReminderStatus){
+            .alarms_enabled = alarm_enabled, .prompts_enabled = prompt_enabled,
+            .time_valid = clock >= ALARM_TIME_VALID, .next_alarm = ui.next_alarm.at,
+            .next_prompt = ui.next_prompt.at, .alarm_revision = alarm_revision,
+            .prompt_revision = prompt_revision,
+        });
         const bool ringing = ui.alarm_until != 0;
         atomic_store(&top_hold_allowed, ui_top_hold_available(&ui));
+        const unsigned updated_stations = radio_store_read(&stations, station_revision);
+        if (updated_stations != station_revision) {
+            station_revision = updated_stations;
+            ui_radio_catalog(&ui, &stations);
+        }
         const bool play = ui.radio != RADIO_STOPPED && ui.radio != RADIO_OFFLINE;
         const bool local_page = ui_music_page(&ui);
         const bool local_play = local_page && ui_music_playing(&ui);
@@ -303,7 +318,7 @@ void app_main(void)
             chime_prompt_queue(boundary, &prompts, prompt_due(&prompts, boundary), prompt_generation);
         }
         ui.chime_preview = false;
-        radio_request(ui.radio_epoch, ui.radio_station, play, ui_volume(&ui));
+        radio_request(ui.radio_epoch, ui_radio_station(&ui), play, ui_volume(&ui));
         if (play) ui_radio_feedback(&ui, ui.radio_epoch, radio_feedback(ui.radio_epoch));
         voice_volume(ui_volume(&ui));
         const bool voice_should_open = ui.screen == UI_AI && !ringing;

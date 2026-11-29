@@ -143,6 +143,27 @@ static void radio(void)
     open("返回", UI_HOME);
 }
 
+static void radio_catalog_navigation(void)
+{
+    const Ui saved = ui;
+    const RadioCatalog custom = {.count = 2, .stations = {
+        {51, "测试电台", "https://example.test/live.m3u8"},
+        {3, "音乐之声", "https://example.test/music.m3u8"},
+    }};
+    ui_radio_catalog(&ui, &custom);
+    open("收音机", UI_RADIO);
+    assert(ui_count(&ui) == 3);
+    label("音乐之声");
+    key(UI_PREVIOUS);
+    label("测试电台");
+    key(UI_CONFIRM);
+    assert(ui_radio_station(&ui)->id == 51);
+    ui_radio_catalog(&ui, &(RadioCatalog){0});
+    assert(ui_count(&ui) == 1 && ui.radio == RADIO_STOPPED && !ui_radio_station(&ui));
+    open("返回", UI_HOME);
+    ui = saved;
+}
+
 static void local_music(void)
 {
     open("本地音乐", UI_LOCAL);
@@ -594,6 +615,7 @@ int main(int argc, char **argv)
     assert(ui.screen == UI_HOME);
     snapshot("home");
     radio();
+    radio_catalog_navigation();
     local_music();
     open("系统设置", UI_SETTINGS);
     display_settings();

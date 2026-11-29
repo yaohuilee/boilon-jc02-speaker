@@ -425,11 +425,11 @@ static void carousel(uint16_t *frame, const Ui *ui, int height, const uint8_t *f
         int w = (int)(100 - distance * 31), h = (int)(113 - distance * 34);
         int x = 120 + (int)(sinf(offset * 0.78f) * 116) - w / 2;
         const int y = BOX_Y + (height - h) / 2;
-        if (ui->screen == UI_LOCAL && item.target == UI_LOCAL) {
+        if ((ui->screen == UI_LOCAL && item.target == UI_LOCAL) || (ui->screen == UI_RADIO && item.icon == ICON_RADIO)) {
             const char *title = item.label;
             item.label = "";
             choice(frame, item, x, y, w, h, slot == 0, false);
-            const int top = y + (item.icon == ICON_MUSIC ? h / 2 + 5 : (h - FONT_HEIGHT) / 2);
+            const int top = y + (item.icon != ICON_NONE ? h / 2 + 5 : (h - FONT_HEIGHT) / 2);
             const uint16_t color = slot == 0 ? INK : TEXT;
             if (item.icon == ICON_NONE) {
                 int width = 0;
@@ -492,20 +492,25 @@ static void volume_overlay(uint16_t *frame, const Ui *ui)
     center(frame, "上键确认返回", 120, 230, 1, GOLD);
 }
 
-static void radio_summary(uint16_t *frame, const Ui *ui)
+static void radio_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
 {
     static const char *const label[] = {"已停止", "正在连接", "直播中", "Wi-Fi 未连接", "缓冲中", "暂无法播放"};
     static const uint16_t color[] = {MUTED, GOLD, MINT, CORAL, GOLD, CORAL};
     char summary[64];
-    if (ui->radio == RADIO_STOPPED) snprintf(summary, sizeof(summary), "%s", label[ui->radio]);
-    else snprintf(summary, sizeof(summary), "%s · %s", ui_stations[ui->radio_station], label[ui->radio]);
-    center(frame, summary, 120, 209, 1, color[ui->radio]);
+    const RadioStation *station = ui_radio_station(ui);
+    if (!station) font_line(frame, font, "在 Web 配置添加电台", 38, 220, 209, MUTED);
+    else if (ui->radio == RADIO_STOPPED) center(frame, label[ui->radio], 120, 209, 1, MUTED);
+    else {
+        const int status_x = 220 - measure(label[ui->radio], 1);
+        font_line(frame, font, station->name, 20, status_x - 9, 209, color[ui->radio]);
+        text_at(frame, label[ui->radio], status_x, 209, 1, color[ui->radio]);
+    }
     if (ui->volume_overlay) {
         volume_overlay(frame, ui);
         return;
     }
     const char *action = "上键播放";
-    if (ui->focus == UI_STATION_COUNT) action = "上键返回";
+    if (ui->focus == ui->radio_catalog->count) action = "上键返回";
     else if (ui->radio != RADIO_STOPPED) action = ui->focus == (unsigned)ui->radio_station ? "上键停止" : "上键切台";
     snprintf(summary, sizeof(summary), "%s · 长按音量", action);
     center(frame, summary, 120, 230, 1, GOLD);
@@ -1033,7 +1038,7 @@ void ui_render(uint16_t *frame, const Ui *ui, time_t utc, const UiDisplayData *d
         draw_frame(frame, ui, clock, data->battery);
         if (ui_is_menu(ui->screen)) {
             menu(frame, ui, data->caption_font);
-            if (ui->screen == UI_RADIO) radio_summary(frame, ui);
+            if (ui->screen == UI_RADIO) radio_summary(frame, ui, data->caption_font);
             else if (ui->screen == UI_LOCAL) music_summary(frame, ui, data->caption_font);
         } else content(frame, ui, data);
     }

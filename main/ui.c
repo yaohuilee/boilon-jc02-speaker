@@ -5,11 +5,6 @@
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-const char *const ui_stations[] = {
-    [STATION_ECONOMY] = "经济之声",
-    [STATION_CHINA] = "中国之声",
-    [STATION_MUSIC] = "音乐之声",
-};
 const char *const ui_photos[] = {"高山湖泊", "金盏花", "轨道动图"};
 const unsigned ui_album_intervals[] = {3, 5, 8, 10, 15, 30, 60};
 
@@ -137,6 +132,7 @@ void ui_init(Ui *ui, const UiPrefs *prefs, uint64_t now, uint32_t seed)
 {
     *ui = (Ui){.now = now, .random = seed ? seed : 1};
     ui->prefs = ui_prefs_valid(prefs) ? *prefs : ui_defaults();
+    ui_radio_catalog(ui, &radio_defaults);
     show(ui, UI_SPLASH, 0);
     ui->deadline = now + 1000;
 }
@@ -156,7 +152,7 @@ unsigned ui_count(const Ui *ui)
     switch (ui->screen) {
     case UI_HOME: return ARRAY_COUNT(home);
     case UI_SETTINGS: return ARRAY_COUNT(settings);
-    case UI_RADIO: return UI_STATION_COUNT + 1;
+    case UI_RADIO: return ui->radio_catalog->count + 1;
     case UI_LOCAL: return ui->music_catalog ? ui->music_catalog->count + 2 : 1;
     case UI_STANDBY_SETTINGS: case UI_CHIME: return 3;
     case UI_ALARMS: {
@@ -195,7 +191,7 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
     case UI_HOME: return home[index];
     case UI_SETTINGS: return settings[index];
     case UI_RADIO:
-        if (index < UI_STATION_COUNT) return (UiChoice){ui_stations[index], NULL, ICON_RADIO, UI_RADIO};
+        if (index < ui->radio_catalog->count) return (UiChoice){ui->radio_catalog->stations[index].name, NULL, ICON_RADIO, UI_RADIO};
         return back;
     case UI_LOCAL:
         if (ui->music_catalog) {
@@ -456,6 +452,38 @@ static void scan_music(Ui *ui)
     show(ui, UI_LOCAL, 0);
 }
 
+const RadioStation *ui_radio_station(const Ui *ui)
+{
+    return ui->radio_station < ui->radio_catalog->count ? &ui->radio_catalog->stations[ui->radio_station] : NULL;
+}
+
+void ui_radio_catalog(Ui *ui, const RadioCatalog *catalog)
+{
+    const bool returning = (ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) &&
+                           ui->return_screen == UI_RADIO;
+    ui->radio_catalog = catalog;
+    ui->radio_station = 0;
+    for (unsigned i = 0; i < catalog->count; ++i) {
+        if (catalog->stations[i].id == ui->radio_station_id) {
+            ui->radio_station = i;
+            break;
+        }
+    }
+    const RadioStation *selected = ui_radio_station(ui);
+    ui->radio_station_id = selected ? selected->id : 0;
+    if (ui->radio != RADIO_STOPPED) {
+        ui->radio = RADIO_STOPPED;
+        ui->volume_overlay = false;
+        ++ui->radio_epoch;
+    }
+    if (ui->screen == UI_RADIO) {
+        ui->focus = ui->radio_station;
+        ui->carousel_step = 0;
+    }
+    if (returning) ui->return_focus = ui->radio_station;
+    ++ui->draw_revision;
+}
+
 void ui_music_catalog(Ui *ui, const MusicCatalog *catalog)
 {
     const bool first = ui->music_catalog == NULL;
@@ -522,7 +550,7 @@ void ui_voice_captions(Ui *ui, uint32_t session, const UiVoiceCaptions *captions
 static void activate_menu(Ui *ui)
 {
     if (ui->screen == UI_RADIO) {
-        if (ui->focus == UI_STATION_COUNT) {
+        if (ui->focus == ui->radio_catalog->count) {
             ui->radio = RADIO_STOPPED;
             ++ui->radio_epoch;
             show(ui, UI_HOME, 0);
@@ -531,7 +559,8 @@ static void activate_menu(Ui *ui)
             ++ui->radio_epoch;
             ++ui->draw_revision;
         } else {
-            ui->radio_station = (UiStation)ui->focus;
+            ui->radio_station = ui->focus;
+            ui->radio_station_id = ui_radio_station(ui)->id;
             start_radio(ui);
         }
         return;

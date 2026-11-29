@@ -17,9 +17,12 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "radio.h"
+#include "radio_store.h"
 #include "vendor/qrcodegen.h"
 #include "web_ui.h"
 
@@ -46,6 +49,28 @@ static atomic_bool time_sync_pending;
 static uint32_t trial_lease;
 static unsigned attempts, last_pin;
 static char web_session[33];
+static portMUX_TYPE reminder_status_lock = portMUX_INITIALIZER_UNLOCKED;
+static WebReminderStatus reminder_status;
+
+void network_publish_reminders(const WebReminderStatus *status)
+{
+    portENTER_CRITICAL(&reminder_status_lock);
+    reminder_status = *status;
+    portEXIT_CRITICAL(&reminder_status_lock);
+}
+
+WebReminderStatus network_reminder_status(unsigned alarm_revision, unsigned prompt_revision)
+{
+    // A Web save can be followed by a GET before the app loop consumes the new revisions.
+    for (unsigned waited = 0;; ++waited) {
+        portENTER_CRITICAL(&reminder_status_lock);
+        const WebReminderStatus status = reminder_status;
+        portEXIT_CRITICAL(&reminder_status_lock);
+        if ((status.alarm_revision == alarm_revision && status.prompt_revision == prompt_revision) ||
+            waited == 4) return status;
+        vTaskDelay(1);
+    }
+}
 
 static void connect_station(const NetworkCredentials *credentials)
 {
@@ -442,9 +467,113 @@ void network_stop(void)
     stop_access_point();
 }
 
-static bool album_authorized(httpd_req_t *request)
+static bool config_authorized(httpd_req_t *request)
 {
     return service == UI_WEB && is_local_endpoint(request) && web_signed_in(request);
+}
+
+static esp_err_t get_radio_page(httpd_req_t *request)
+{
+    if (!config_authorized(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    return web_ui_radio(request);
+}
+
+static esp_err_t radio_notice(httpd_req_t *request, const char *status, const char *title, const char *message)
+{
+    httpd_resp_set_status(request, status);
+    return web_ui_notice(request, title, message, "/radio");
+}
+
+static esp_err_t check_radio_source(httpd_req_t *request, const char *url)
+{
+    httpd_resp_set_type(request, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    if (!radio_url_valid(url)) {
+        httpd_resp_set_status(request, "400 Bad Request");
+        return httpd_resp_sendstr(request, "请输入完整的 HTTP 或 HTTPS 电台地址。");
+    }
+    const RadioProbe result = radio_probe(url);
+    if (result == RADIO_PROBE_OK) return httpd_resp_sendstr(request, "直播列表与 TS 分片可读取。");
+    httpd_resp_set_status(request, result == RADIO_PROBE_UNSUPPORTED ? "415 Unsupported Media Type" : "502 Bad Gateway");
+    return httpd_resp_sendstr(request, result == RADIO_PROBE_UNSUPPORTED
+        ? "地址能访问，但未读到受支持的 HLS 直播媒体列表或 MPEG-TS 分片。"
+        : "音箱无法连接或完整读取电台源，请检查地址和网络。");
+}
+
+static esp_err_t post_radio_page(httpd_req_t *request)
+{
+    if (!config_authorized(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    char type[40], body[1024];
+    if (httpd_req_get_hdr_value_str(request, "Content-Type", type, sizeof(type)) != ESP_OK ||
+        strcmp(type, "application/x-www-form-urlencoded") || !receive_form(request, body, sizeof(body))) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, NULL);
+    }
+
+    unsigned slot = UINT32_MAX, revision = 0;
+    char action[12] = "";
+    RadioStation station = {0};
+    bool form_valid = true, fields_valid = true;
+    char *rest = NULL;
+    for (char *field = strtok_r(body, "&", &rest); field; field = strtok_r(NULL, "&", &rest)) {
+        char *value = strchr(field, '=');
+        if (!value) continue;
+        *value++ = 0;
+        if (!strcmp(field, "slot")) form_valid &= form_number(value, &slot);
+        else if (!strcmp(field, "rev")) form_valid &= form_number(value, &revision);
+        else if (!strcmp(field, "action")) form_valid &= decode(value, action, sizeof(action));
+        else if (!strcmp(field, "name")) fields_valid &= decode(value, station.name, sizeof(station.name));
+        else if (!strcmp(field, "url")) fields_valid &= decode(value, station.url, sizeof(station.url));
+    }
+    if (form_valid && !strcmp(action, "probe")) return check_radio_source(request, fields_valid ? station.url : "");
+
+    RadioCatalog catalog;
+    const unsigned current = radio_store_read(&catalog, 0);
+    if (!form_valid || !revision) return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, NULL);
+    if (current != revision) return radio_notice(request, "409 Conflict", "电台列表已更新", "请返回列表后重试。");
+
+    const char *location = "/radio?result=saved";
+    if (!strcmp(action, "restore")) {
+        catalog = radio_defaults;
+        location = "/radio?result=restored";
+    } else if (!strcmp(action, "save") && slot <= catalog.count && slot < RADIO_STATION_LIMIT &&
+               fields_valid && radio_station_valid(&station)) {
+        if (slot < catalog.count) {
+            station.id = catalog.stations[slot].id;
+        } else {
+            bool collision;
+            do {
+                station.id = esp_random();
+                collision = station.id <= radio_defaults.count;
+                for (unsigned i = 0; i < catalog.count && !collision; ++i) {
+                    collision = catalog.stations[i].id == station.id;
+                }
+            } while (collision);
+            ++catalog.count;
+        }
+        catalog.stations[slot] = station;
+    } else if (!strcmp(action, "delete") && slot < catalog.count) {
+        --catalog.count;
+        memmove(&catalog.stations[slot], &catalog.stations[slot + 1],
+                (catalog.count - slot) * sizeof(station));
+        catalog.stations[catalog.count] = (RadioStation){0};
+        location = "/radio?result=deleted";
+    } else if ((!strcmp(action, "up") && slot > 0 && slot < catalog.count) ||
+               (!strcmp(action, "down") && slot < catalog.count && slot + 1 < catalog.count)) {
+        const unsigned other = action[0] == 'u' ? slot - 1 : slot + 1;
+        station = catalog.stations[other];
+        catalog.stations[other] = catalog.stations[slot];
+        catalog.stations[slot] = station;
+        location = "/radio?result=moved";
+    } else {
+        return radio_notice(request, "400 Bad Request", "无法保存电台",
+                            "请检查电台名称、HTTP(S) 地址和列表容量。");
+    }
+    const esp_err_t result = radio_store_save(&catalog, revision);
+    if (result == ESP_ERR_INVALID_STATE) return radio_notice(request, "409 Conflict", "电台列表已更新", "请返回列表后重试。");
+    if (result != ESP_OK) return radio_notice(request, "500 Internal Server Error", "保存失败", "设备暂时无法保存电台列表。");
+    httpd_resp_set_hdr(request, "Location", location);
+    httpd_resp_set_status(request, "303 See Other");
+    return html(request, "");
 }
 
 static esp_err_t get_web_asset(httpd_req_t *request)
@@ -462,8 +591,8 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;
     if (screen == UI_WEB) {
-        config.stack_size = 8192;
-        config.max_uri_handlers = 11;
+        config.stack_size = 10240;
+        config.max_uri_handlers = 13;
         config.max_open_sockets = 5;
     }
     service = screen;
@@ -472,12 +601,16 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     const httpd_uri_t post = {.uri = "/", .method = HTTP_POST, .handler = post_page};
     const httpd_uri_t css = {.uri = "/config.css", .method = HTTP_GET, .handler = get_web_asset};
     const httpd_uri_t js = {.uri = "/config.js", .method = HTTP_GET, .handler = get_web_asset};
+    const httpd_uri_t radio_get = {.uri = "/radio", .method = HTTP_GET, .handler = get_radio_page};
+    const httpd_uri_t radio_post = {.uri = "/radio", .method = HTTP_POST, .handler = post_radio_page};
     if (httpd_start(&server, &config) != ESP_OK ||
         httpd_register_uri_handler(server, &get) != ESP_OK ||
         httpd_register_uri_handler(server, &post) != ESP_OK ||
         httpd_register_uri_handler(server, &css) != ESP_OK ||
         httpd_register_uri_handler(server, &js) != ESP_OK ||
-        (screen == UI_WEB && album_web_register(server, album_authorized) != ESP_OK)) {
+        (screen == UI_WEB && (album_web_register(server, config_authorized) != ESP_OK ||
+                              httpd_register_uri_handler(server, &radio_get) != ESP_OK ||
+                              httpd_register_uri_handler(server, &radio_post) != ESP_OK))) {
         stop_server();
         return false;
     }

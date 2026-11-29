@@ -1,11 +1,11 @@
 "use strict";
 
-function confirmAction(message) {
+function confirmAction(message, title = "确认删除", accept = "删除") {
     const dialog = document.createElement("dialog");
     if (typeof dialog.showModal !== "function") return Promise.resolve(window.confirm(message));
-    dialog.innerHTML = `<h2 id="confirm-title">确认删除</h2><p></p>
+    dialog.innerHTML = `<h2 id="confirm-title">${title}</h2><p></p>
         <form method="dialog" class="actions"><button class="btn" value="cancel" autofocus>取消</button>
-        <button class="btn danger" value="delete">删除</button></form>`;
+        <button class="btn danger" value="delete">${accept}</button></form>`;
     dialog.setAttribute("aria-labelledby", "confirm-title");
     dialog.querySelector("p").textContent = message;
     document.body.append(dialog);
@@ -43,10 +43,15 @@ for (const form of document.querySelectorAll("[data-rule], [data-bytes]")) {
     const message = form.querySelector("[data-form-error]");
     form.addEventListener("input", () => { if (message) message.hidden = true; });
     form.addEventListener("submit", async event => {
-        if (event.submitter?.value === "delete") {
+        const action = event.submitter?.value;
+        if (action === "up" || action === "down") return;
+        if (action === "delete" || action === "restore") {
             if (permittedDelete) return;
             event.preventDefault();
-            if (await confirmAction("删除这条提醒？")) {
+            const accepted = action === "restore"
+                ? await confirmAction("恢复默认会替换现有列表。继续吗？", "恢复默认电台", "恢复默认")
+                : await confirmAction(form.hasAttribute("data-station") ? "删除这台电台？" : "删除这条提醒？");
+            if (accepted) {
                 permittedDelete = true;
                 form.requestSubmit(event.submitter);
                 permittedDelete = false;
@@ -74,8 +79,40 @@ for (const form of document.querySelectorAll("[data-rule], [data-bytes]")) {
         message.hidden = false;
     });
 
-    const deleteButton = form.querySelector("button[value=delete]");
-    if (deleteButton) deleteButton.disabled = false;
+    for (const button of form.querySelectorAll("button[value=delete], button[value=restore]")) {
+        button.disabled = false;
+    }
+    const probe = form.querySelector("[data-probe]");
+    if (probe) {
+        const field = form.elements.namedItem("url");
+        const result = form.querySelector("[data-probe-status]");
+        probe.disabled = false;
+        probe.addEventListener("click", async () => {
+            if (!field.reportValidity()) return;
+            const source = field.value;
+            probe.disabled = true;
+            result.hidden = false;
+            result.className = "notice info";
+            result.textContent = "正在通过音箱测试地址…";
+            try {
+                const response = await fetch("/radio", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/x-www-form-urlencoded"},
+                    body: new URLSearchParams({action: "probe", url: source}),
+                });
+                const text = await response.text();
+                result.className = response.ok ? "notice success" : "notice error";
+                result.textContent = response.status === 404 ? "会话已结束，请重新登录。" : text;
+            } catch {
+                result.className = "notice error";
+                result.textContent = "无法连接音箱，请检查 Web 配置是否仍开启。";
+            } finally {
+                probe.disabled = false;
+                if (field.value !== source) result.hidden = true;
+            }
+        });
+        field.addEventListener("input", () => { result.hidden = true; });
+    }
 
     if (date) {
         const weekdays = form.querySelector("fieldset");

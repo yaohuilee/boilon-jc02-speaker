@@ -7,6 +7,7 @@
 #include "alarm_schedule.h"
 #include "album_catalog.h"
 #include "music_catalog.h"
+#include "radio_catalog.h"
 
 typedef enum {
     UI_OFF, UI_SPLASH, UI_HOME, UI_SETTINGS, UI_RADIO, UI_LOCAL, UI_AI, UI_GALLERY,
@@ -21,7 +22,6 @@ typedef enum { UI_GRID4, UI_GRID9, UI_CAROUSEL, UI_LAYOUT_COUNT } UiLayout;
 typedef enum { UI_CHIME_OFF, UI_CHIME_VOICE, UI_CHIME_BELL } UiChime;
 typedef enum { UI_NO_POWER_CHANGE, UI_POWER_RESTART, UI_POWER_SLEEP } UiPower;
 typedef enum { RADIO_STOPPED, RADIO_CONNECTING, RADIO_ONLINE, RADIO_OFFLINE, RADIO_BUFFERING, RADIO_FAILED } UiRadio;
-typedef enum { STATION_ECONOMY, STATION_CHINA, STATION_MUSIC, UI_STATION_COUNT } UiStation;
 typedef enum { AI_IDLE, AI_CONNECTING, AI_BINDING, AI_LISTEN, AI_THINK, AI_REPLY, AI_OFFLINE, AI_ERROR } UiDialogue;
 typedef enum { UI_EYE_BLINK, UI_EYE_LEFT, UI_EYE_RIGHT, UI_EYE_DROWSY, UI_EYE_GESTURE_COUNT } UiEyeGesture;
 enum { UI_EYE_IDLE_MS = 1100, UI_EYE_WAKE_MS = 480, UI_EYE_REPLY_MS = 480 };
@@ -57,7 +57,9 @@ typedef struct {
     unsigned focus, return_focus, photo, reminder;
     uint32_t fixed_album_id;
     AlbumCatalog album;
-    UiStation radio_station;
+    unsigned radio_station;
+    uint32_t radio_station_id;
+    const RadioCatalog *radio_catalog;
     unsigned prefs_revision, draw_revision, web_code;
     uint64_t now, idle_since, deadline, photo_deadline, web_expires, gallery_saved_until;
     uint32_t radio_epoch, voice_session;
@@ -92,7 +94,6 @@ enum { UI_PHOTO_COUNT = 3, UI_CAROUSEL_MS = 420 };
 extern "C" {
 #endif
 
-extern const char *const ui_stations[UI_STATION_COUNT];
 extern const char *const ui_photos[UI_PHOTO_COUNT];
 extern const unsigned ui_album_intervals[];
 
@@ -106,6 +107,8 @@ uint32_t ui_photo_id(const Ui *ui);
 void ui_album_update(Ui *ui, const AlbumCatalog *catalog);
 void ui_set_signal(Ui *ui, unsigned signal);
 void ui_radio_feedback(Ui *ui, uint32_t epoch, UiRadio state);
+void ui_radio_catalog(Ui *ui, const RadioCatalog *catalog);
+const RadioStation *ui_radio_station(const Ui *ui);
 bool ui_music_page(const Ui *ui);
 bool ui_music_playing(const Ui *ui);
 void ui_music_catalog(Ui *ui, const MusicCatalog *catalog);
