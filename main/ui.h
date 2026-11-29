@@ -98,6 +98,7 @@ extern const char *const ui_photos[UI_PHOTO_COUNT];
 extern const unsigned ui_album_intervals[];
 
 UiPrefs ui_defaults(void);
+UiPrefs ui_fixed_standby_prefs(const UiPrefs *prefs);
 bool ui_prefs_valid(const UiPrefs *prefs);
 void ui_init(Ui *ui, const UiPrefs *prefs, uint64_t now, uint32_t seed);
 void ui_key(Ui *ui, UiKey key, uint64_t now);

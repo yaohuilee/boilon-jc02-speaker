@@ -87,6 +87,14 @@ UiPrefs ui_defaults(void)
                      .seconds = 1, .album_rotate = 1, .album_interval = 2, .album_brightness = 50};
 }
 
+UiPrefs ui_fixed_standby_prefs(const UiPrefs *prefs)
+{
+    UiPrefs fixed = *prefs;
+    fixed.standby_photo = 1;
+    fixed.album_rotate = 0;
+    return fixed;
+}
+
 bool ui_prefs_valid(const UiPrefs *p)
 {
     return p && p->layout < UI_LAYOUT_COUNT && p->brightness >= 10 && p->brightness <= 100 &&
@@ -745,8 +753,7 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
             if (key == UI_CONFIRM) {
                 if (!ui->focus) {
                     save_fixed_photo(ui);
-                    ui->prefs.standby_photo = 1;
-                    ui->prefs.album_rotate = 0;
+                    ui->prefs = ui_fixed_standby_prefs(&ui->prefs);
                     ui->gallery_saved_until = now + 1800;
                 }
                 ui->gallery_confirm = false;

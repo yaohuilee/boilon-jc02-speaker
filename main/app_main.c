@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include "album.h"
+#include "album_web.h"
 #include "alarm_sound.h"
 #include "alarm_store.h"
 #include "audio.h"
@@ -32,7 +33,7 @@
 #include "debug_keys.h"
 #endif
 
-enum { PREFS_VERSION = 1, KEY_POLL_MS = 5, DEBOUNCE_MS = 20, TOP_HOLD_MS = 650 };
+enum { PREFS_VERSION = 2, KEY_POLL_MS = 5, DEBOUNCE_MS = 20, TOP_HOLD_MS = 650 };
 static const char *const TAG = "jc02";
 static QueueHandle_t events;
 static atomic_bool top_hold_allowed;
@@ -41,7 +42,8 @@ extern const uint8_t calendula[] asm("_binary_calendula_rgb565_start");
 extern const uint8_t caption_font[] asm("_binary_caption_font_bin_start");
 extern const uint8_t orbit[] asm("_binary_orbit_rgb565_start");
 
-typedef struct { uint8_t version; UiPrefs value; } StoredPrefs;
+typedef struct { uint8_t version; UiPrefs value; } LegacyPrefs;
+typedef struct { uint8_t version; UiPrefs value; uint32_t fixed_album_id; } StoredPrefs;
 
 static uint64_t monotonic_ms(void)
 {
@@ -55,11 +57,18 @@ static UiPrefs load_prefs(uint32_t *fixed_album_id)
     StoredPrefs stored = {0};
     size_t size = sizeof(stored);
     esp_err_t result = nvs_get_blob(nvs, "prefs", &stored, &size);
-    nvs_get_u32(nvs, "fixed_album", fixed_album_id);
+    UiPrefs prefs = ui_defaults();
+    if (result == ESP_OK && ui_prefs_valid(&stored.value)) {
+        if (size == sizeof(stored) && stored.version == PREFS_VERSION) {
+            prefs = stored.value;
+            *fixed_album_id = stored.fixed_album_id;
+        } else if (size == sizeof(LegacyPrefs) && stored.version == 1) {
+            prefs = stored.value;
+            nvs_get_u32(nvs, "fixed_album", fixed_album_id);
+        }
+    }
     nvs_close(nvs);
-    if (result != ESP_OK || size != sizeof(stored) || stored.version != PREFS_VERSION ||
-        !ui_prefs_valid(&stored.value)) return ui_defaults();
-    return stored.value;
+    return prefs;
 }
 
 static esp_err_t save_prefs(const UiPrefs *prefs, uint32_t fixed_album_id)
@@ -67,9 +76,8 @@ static esp_err_t save_prefs(const UiPrefs *prefs, uint32_t fixed_album_id)
     nvs_handle_t nvs;
     esp_err_t result = nvs_open("jc02_ui", NVS_READWRITE, &nvs);
     if (result != ESP_OK) return result;
-    const StoredPrefs stored = {.version = PREFS_VERSION, .value = *prefs};
+    const StoredPrefs stored = {.version = PREFS_VERSION, .value = *prefs, .fixed_album_id = fixed_album_id};
     result = nvs_set_blob(nvs, "prefs", &stored, sizeof(stored));
-    if (result == ESP_OK) result = nvs_set_u32(nvs, "fixed_album", fixed_album_id);
     if (result == ESP_OK) result = nvs_commit(nvs);
     nvs_close(nvs);
     return result;
@@ -210,6 +218,22 @@ void app_main(void)
                 ESP_LOGI(TAG, "Radio volume %s: %u%%, stream=%" PRIu32, action, ui_volume(&ui), ui.radio_epoch);
             }
         }
+        const AlbumWebSelection selection = album_web_selection();
+        bool web_photo_saved = false;
+        if (selection.ticket) {
+            const UiPrefs prefs = ui_fixed_standby_prefs(&ui.prefs);
+            const esp_err_t saved = save_prefs(&prefs, selection.photo_id);
+            web_photo_saved = saved == ESP_OK;
+            if (web_photo_saved) {
+                ui.prefs = prefs;
+                ui.fixed_album_id = selection.photo_id;
+                persisted = ++ui.prefs_revision;
+                ++ui.draw_revision;
+            } else {
+                ESP_LOGW(TAG, "Could not save Web standby photo: %s", esp_err_to_name(saved));
+            }
+        }
+        album_web_publish(&ui, selection.ticket, web_photo_saved);
         if (ui.prefs_revision != persisted && (ui.power != UI_NO_POWER_CHANGE || now - ui.idle_since >= 750)) {
             esp_err_t saved = save_prefs(&ui.prefs, ui.fixed_album_id);
             if (saved != ESP_OK) ESP_LOGW(TAG, "Could not save settings: %s", esp_err_to_name(saved));

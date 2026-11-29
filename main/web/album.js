@@ -16,10 +16,11 @@ const dropZone = document.querySelector(".drop-zone");
 const lightbox = document.querySelector("#photo-dialog");
 const clearButton = document.querySelector("#clear");
 const quota = document.querySelector("#photo-quota");
+const standbyNote = document.querySelector("#standby-status");
 const notice = document.querySelector("#notice");
 const photos = document.querySelector("#photos");
 let selectedFile, previewUrl;
-let uploading = false;
+let uploading = false, changingPhoto = false;
 let listRevision = 0;
 
 function canvas(width, height) {
@@ -154,9 +155,47 @@ function feedback(message, tone = "info") {
     notice.hidden = !message;
 }
 
+async function standbyStatus() {
+    return (await request("/album/standby")).json();
+}
+
+function markStandby(status) {
+    let selected;
+    for (const card of photos.querySelectorAll("[data-photo-id]")) {
+        const configured = status.fixed === card.dataset.photoId;
+        const active = configured && status.mode === "fixed";
+        card.classList.toggle("is-fixed", active);
+        card.querySelector(".tag").hidden = !active;
+        card.querySelector("[data-set-standby]").disabled = active;
+        if (configured) selected = card.dataset.photoName;
+    }
+    if (status.mode === "clock") standbyNote.textContent = "当前待机显示时钟。";
+    else if (status.mode === "rotate") standbyNote.textContent = "当前待机相册使用轮播。";
+    else standbyNote.textContent = selected ? `当前固定待机图：${selected}`
+                                             : `当前固定待机图：内置「${status.fallbackName}」`;
+    standbyNote.hidden = false;
+}
+
+async function saveStandby(id) {
+    const response = await request("/album/standby?id=" + id, {method: "POST"});
+    const ticket = Number(await response.text());
+    for (let attempt = 0; attempt < 20; ++attempt) {
+        const status = await standbyStatus();
+        if (status.ticket === ticket) {
+            markStandby(status);
+            if (!status.saved) throw new Error("保存待机图失败，请稍后重试。");
+            return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error("暂未收到保存结果，请刷新后查看。");
+}
+
 function item(id, name, revision) {
     const article = document.createElement("article");
     article.className = "photo-card";
+    article.dataset.photoId = id;
+    article.dataset.photoName = name;
     const open = document.createElement("button");
     open.className = "photo-preview";
     open.type = "button";
@@ -170,6 +209,16 @@ function item(id, name, revision) {
     const label = document.createElement("p");
     label.textContent = name;
     label.title = name;
+    const badge = document.createElement("span");
+    badge.className = "tag enabled";
+    badge.textContent = "当前固定待机图";
+    badge.hidden = true;
+    const set = document.createElement("button");
+    set.type = "button";
+    set.className = "btn";
+    set.dataset.setStandby = "";
+    set.textContent = "设为待机图";
+    set.setAttribute("aria-label", "设为固定待机图 " + name);
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "btn danger";
@@ -185,20 +234,45 @@ function item(id, name, revision) {
         lightbox.querySelector("img").src = url;
         lightbox.showModal();
     };
-    remove.onclick = async () => {
-        if (!await confirmAction(`删除「${name}」？`)) return;
-        remove.disabled = true;
+    set.onclick = async () => {
+        if (changingPhoto || uploading) return;
+        changingPhoto = set.disabled = true;
         try {
-            await request(url, {method: "POST"});
-            feedback("照片已删除。", "success");
+            feedback("正在保存固定待机图…");
+            await saveStandby(id);
+            feedback("已设为固定待机图。", "success");
+        } catch (error) {
+            feedback(error.message, "error");
+            set.disabled = false;
+        } finally {
+            changingPhoto = false;
+        }
+    };
+    remove.onclick = async () => {
+        if (changingPhoto || uploading) return;
+        changingPhoto = remove.disabled = true;
+        try {
+            const current = await standbyStatus();
+            const fixed = current.fixed === id;
+            const warning = current.mode === "fixed" ? "删除后待机将回退到" : "以后固定显示时将使用";
+            const message = `删除「${name}」？` +
+                (fixed ? `${warning}内置「${current.fallbackName}」。` : "");
+            if (!await confirmAction(message)) return;
+            const destination = fixed ? url + "&fallback=" + current.fallback : url;
+            await request(destination, {method: "POST"});
             await loadPhotos();
+            feedback(fixed && current.mode === "fixed" ? `照片已删除。待机图已回退到内置「${current.fallbackName}」。`
+                                                       : "照片已删除。", "success");
         } catch (error) {
             feedback(error.message, "error");
         } finally {
-            remove.disabled = false;
+            changingPhoto = remove.disabled = false;
         }
     };
-    meta.append(label, remove);
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    actions.append(set, remove);
+    meta.append(label, badge, actions);
     article.append(open, meta);
     photos.append(article);
     return async () => {
@@ -218,14 +292,17 @@ async function loadPhotos() {
     const revision = ++listRevision;
     const response = await request("/album/list");
     const entries = (await response.text()).trimEnd().split("\n").filter(Boolean);
+    const status = await standbyStatus();
     if (revision !== listRevision) return;
     photos.replaceChildren();
     quota.textContent = entries.length + " / 16 张";
     if (!entries.length) {
         emptyGallery("还没有上传的照片。");
+        markStandby(status);
         return;
     }
     const thumbnails = entries.map(entry => item(entry.slice(0, 8), entry.slice(9), revision));
+    markStandby(status);
     // The device accepts a limited number of connections. Load previews in order.
     for (const load of thumbnails) await load();
 }
@@ -286,7 +363,7 @@ lightbox.addEventListener("close", () => lightbox.querySelector("img").removeAtt
 form.addEventListener("submit", async event => {
     event.preventDefault();
     const file = selectedFile;
-    if (!file || uploading) return;
+    if (!file || uploading || changingPhoto) return;
     uploading = true;
     submit.disabled = input.disabled = clearButton.disabled = true;
     try {

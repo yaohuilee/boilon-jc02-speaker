@@ -45,7 +45,9 @@ python -m esptool --chip esp32s3 --port PORT --after hard_reset verify_flash 0x0
 | voice_data | `0x410000` | `0x300000` | 只读 ESP-TTS「小乐」音库 |
 | radio_wifi | `0x7E0000` | `0x006000` | 旧收音机 Wi-Fi 配置迁移来源 |
 
-样机于 2026-11-29 烧录 Web 电台管理最终修复版（当时的 `build/debug/jc02.bin`），仅更新 `0x020000` 应用分区。应用大小 3,765,200 字节，烧录哈希校验通过。启动 ELF 前缀为 `5614d491a`，应用 SHA-256 为 `850ff2c66356381fd70162909e3b3f16eb5b4ef2a9e24656d8551601939404a1`。[电台实机验收](#2026-11-29-web-电台管理验收)
+样机于 2026-11-29 烧录 Web 相册固定待机图版（当时的 `build/debug/jc02.bin`），仅更新 `0x020000` 应用分区。应用大小 3,770,816 字节，烧录哈希校验通过。应用 SHA-256 为 `88bf64e609afe840d055057e539853469a5a62f0cc46c2e05fe0a0cbe68ea253`。[固定待机图实机验收](#2026-11-29-web-相册固定待机图验收)
+
+同日曾烧录 Web 电台管理最终修复版（当时的 `build/debug/jc02.bin`），仅更新 `0x020000` 应用分区。应用大小 3,765,200 字节，烧录哈希校验通过。启动 ELF 前缀为 `5614d491a`，应用 SHA-256 为 `850ff2c66356381fd70162909e3b3f16eb5b4ef2a9e24656d8551601939404a1`。[电台实机验收](#2026-11-29-web-电台管理验收)
 
 同日曾烧录 Web 配置改版的删除确认修复版，使用当时生成的 USB 调试应用（`build/debug/jc02.bin`），仅更新 `0x020000` 应用分区。应用大小 3,750,016 字节，烧录哈希校验通过。启动 ELF 前缀为 `72bab7e75`，应用 SHA-256 为 `b1168b3c13d8bc7d5f62b7bf25accd5666f467c28bc736f73db8c6c778031ada`。[Web 配置改版验收](#2026-11-29-web-配置改版验收)
 
@@ -199,3 +201,16 @@ ESP-IDF 5.5.3 的正式版和 USB 调试版均编译通过。将规则删除确�
 - 已删除临时电台，恢复三个默认台与测试前的音量。恢复默认后复测经济之声可播放，音箱回到主菜单。
 
 本地记录位于 `build/radio-web-final-flash.log`、`build/radio-web-device-serial.log`、`build/radio-web-device-final-resume.log`、`build/radio-web-device-final-browser.log`、`build/radio-web-device-listen.log` 和 `build/radio-web-device-final-test.log`。
+
+### 2026-11-29 Web 相册固定待机图验收
+
+ESP-IDF 5.5.3 正式版和 USB 调试版均编译通过，调试镜像写入应用分区并通过校验。主机测试覆盖旧版设置读取、固定图保存、保存失败和删除确认参数。本地浏览器复测了设定、标记、取消删除和回退提示。
+
+| 实机项目 | 方式和结果 |
+| --- | --- |
+| 手机扫码、设定与刷新 | 实体手机扫屏幕二维码，输入六位码进入相册，将 `待机验收.png` 设为固定待机图。现场确认刷新后仍显示「当前固定待机图」。 |
+| 机身显示与重启保留 | 退出 Web 后等待自动待机，串口确认设备选中上传图并读取到 LCD 图帧。菜单重启后，机身再次待机仍使用同一张图。手机重新扫码确认固定图标记仍在。 |
+| 删除确认与取消 | 手机点删除后，确认框显示回退到内置「高山湖泊」。取消后原图仍能预览。直接提交缺少回退确认的删除请求被拒绝。 |
+| 删除后回退 | 手机确认删除后，原图地址返回 404。机身自动进入相册待机，串口确认选中内置图，现场确认实际显示「高山湖泊」。 |
+
+已清理临时照片，恢复原待机设置，设备回到主菜单。本地记录位于 `build/album-standby-flash.log`、`build/album-standby-after-set.log`、`build/album-standby-after-delete.log` 和 `build/album-standby-cleanup.log`。

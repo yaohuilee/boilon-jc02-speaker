@@ -592,7 +592,7 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     config.lru_purge_enable = true;
     if (screen == UI_WEB) {
         config.stack_size = 10240;
-        config.max_uri_handlers = 13;
+        config.max_uri_handlers = 15;
         config.max_open_sockets = 5;
     }
     service = screen;
