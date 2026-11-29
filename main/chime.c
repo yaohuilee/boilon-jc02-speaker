@@ -27,7 +27,7 @@ typedef struct {
     TickType_t queued;
     UiChime mode;
     unsigned hour;
-    unsigned prompt_generation, prompt_slot;
+    unsigned prompt_generation, prompt_slot, prompt_preview_id;
     char text[PROMPT_TEXT_BYTES];
 } ChimeRequest;
 
@@ -42,6 +42,7 @@ static const char *const TAG = "jc02-chime";
 static QueueHandle_t requests;
 static atomic_uint playback;
 static atomic_uint prompt_generation;
+static atomic_uint prompt_preview;
 static atomic_bool preview_playing;
 
 static uint32_t clip_offset(unsigned index)
@@ -90,6 +91,7 @@ static int decode_adpcm(unsigned nibble, int *value, int *index)
 static bool selected(const ChimeRequest *request, unsigned status)
 {
     if (!(status & VOLUME_MASK)) return false;
+    if (request->prompt_preview_id) return request->prompt_preview_id == atomic_load(&prompt_preview);
     if (request->prompt_generation) return request->prompt_generation == atomic_load(&prompt_generation);
     return ((status & MODE_MASK) >> MODE_SHIFT) == request->mode && (request->boundary || (status & PREVIEW_PAGE));
 }
@@ -176,7 +178,7 @@ static esp_err_t play_clip(const ChimeRequest *request, unsigned clip)
 
 static esp_err_t play_chime(const ChimeRequest *request)
 {
-    if (request->prompt_generation) return speak(request, request->text);
+    if (request->prompt_generation || request->prompt_preview_id) return speak(request, request->text);
     if (request->mode == UI_CHIME_VOICE) return speak_hour(request);
     esp_err_t result = play_clip(request, CLIP_MELODY);
     const unsigned strikes = request->hour % 12 ? request->hour % 12 : 12;
@@ -208,11 +210,14 @@ static void chime_worker(void *context)
     for (;;) {
         ChimeRequest request;
         if (xQueueReceive(requests, &request, portMAX_DELAY) != pdTRUE) continue;
+        const bool prompt_preview_requested = request.prompt_preview_id != 0;
         const bool prompt = request.prompt_generation != 0;
+        const char *label = prompt_preview_requested ? "Voice reminder preview" : prompt ? "Voice reminder" : "Chime";
         esp_err_t result = claim_audio(&request);
         if (result == ESP_OK) {
-            atomic_store(&preview_playing, !request.boundary);
-            if (prompt) ESP_LOGI(TAG, "Voice reminder started: slot=%u", request.prompt_slot);
+            atomic_store(&preview_playing, !request.boundary && !prompt_preview_requested);
+            if (prompt_preview_requested) ESP_LOGI(TAG, "Voice reminder preview started");
+            else if (prompt) ESP_LOGI(TAG, "Voice reminder started: slot=%u", request.prompt_slot);
             else ESP_LOGI(TAG, "%s: %s at %02u:00", request.boundary ? "hourly" : "preview",
                           request.mode == UI_CHIME_VOICE ? "voice" : "Jianghan bell", request.hour);
             result = play_chime(&request);
@@ -220,11 +225,15 @@ static void chime_worker(void *context)
             if (result == ESP_OK && available_volume(&request)) vTaskDelay(pdMS_TO_TICKS(35));
             board_audio_stop(BOARD_AUDIO_CHIME);
             atomic_store(&preview_playing, false);
-            if (result == ESP_OK) ESP_LOGI(TAG, "%s playback completed", prompt ? "Voice reminder" : "Chime");
+            if (result == ESP_OK) ESP_LOGI(TAG, "%s playback completed", label);
         }
-        if (result == ESP_ERR_TIMEOUT) ESP_LOGI(TAG, "%s expired while audio was busy", prompt ? "Voice reminder" : "Chime");
+        if (prompt_preview_requested) {
+            unsigned completed_id = request.prompt_preview_id;
+            atomic_compare_exchange_strong(&prompt_preview, &completed_id, 0);
+        }
+        if (result == ESP_ERR_TIMEOUT) ESP_LOGI(TAG, "%s expired while audio was busy", label);
         else if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "%s failed: %s", prompt ? "Voice reminder" : "Chime", esp_err_to_name(result));
+            ESP_LOGW(TAG, "%s failed: %s", label, esp_err_to_name(result));
         }
     }
 }
@@ -248,6 +257,27 @@ bool chime_preview_playing(void)
 void chime_prompt_settings(unsigned generation)
 {
     atomic_store(&prompt_generation, generation);
+}
+
+void chime_prompt_preview_start(const char *text)
+{
+    static unsigned next_id;
+    if (!requests || !*text || chime_prompt_preview_active()) return;
+    if (++next_id == 0) ++next_id;
+    ChimeRequest request = {.queued = xTaskGetTickCount(), .prompt_preview_id = next_id};
+    snprintf(request.text, sizeof(request.text), "%s", text);
+    atomic_store(&prompt_preview, next_id);
+    if (xQueueSend(requests, &request, 0) != pdTRUE) chime_prompt_preview_cancel();
+}
+
+void chime_prompt_preview_cancel(void)
+{
+    atomic_store(&prompt_preview, 0);
+}
+
+bool chime_prompt_preview_active(void)
+{
+    return atomic_load(&prompt_preview) != 0;
 }
 
 void chime_prompt_queue(time_t boundary, const PromptList *list, unsigned due, unsigned generation)

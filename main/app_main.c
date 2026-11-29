@@ -50,10 +50,11 @@ static uint64_t monotonic_ms(void)
     return esp_timer_get_time() / 1000;
 }
 
-static UiPrefs load_prefs(uint32_t *fixed_album_id)
+static UiPrefs load_prefs(uint32_t *fixed_album_id, uint32_t *last_station_id)
 {
     nvs_handle_t nvs;
     if (nvs_open("jc02_ui", NVS_READONLY, &nvs) != ESP_OK) return ui_defaults();
+    nvs_get_u32(nvs, "last_station", last_station_id);
     StoredPrefs stored = {0};
     size_t size = sizeof(stored);
     esp_err_t result = nvs_get_blob(nvs, "prefs", &stored, &size);
@@ -78,6 +79,17 @@ static esp_err_t save_prefs(const UiPrefs *prefs, uint32_t fixed_album_id)
     if (result != ESP_OK) return result;
     const StoredPrefs stored = {.version = PREFS_VERSION, .value = *prefs, .fixed_album_id = fixed_album_id};
     result = nvs_set_blob(nvs, "prefs", &stored, sizeof(stored));
+    if (result == ESP_OK) result = nvs_commit(nvs);
+    nvs_close(nvs);
+    return result;
+}
+
+static esp_err_t save_last_station(uint32_t station_id)
+{
+    nvs_handle_t nvs;
+    esp_err_t result = nvs_open("jc02_ui", NVS_READWRITE, &nvs);
+    if (result != ESP_OK) return result;
+    result = nvs_set_u32(nvs, "last_station", station_id);
     if (result == ESP_OK) result = nvs_commit(nvs);
     nvs_close(nvs);
     return result;
@@ -159,11 +171,13 @@ void app_main(void)
 
     static Ui ui;
     uint32_t fixed_album_id = 0;
-    UiPrefs prefs = load_prefs(&fixed_album_id);
+    uint32_t saved_station_id = 0;
+    UiPrefs prefs = load_prefs(&fixed_album_id, &saved_station_id);
     UiDisplayData display = {.battery = -1, .photos = {alpine, calendula, orbit}, .caption_font = caption_font};
     ui_init(&ui, &prefs, monotonic_ms(), esp_random());
     unsigned saved_alarm_volume = alarm_sound_load_volume();
     ui.alarm_volume = saved_alarm_volume;
+    if (saved_station_id) ui.radio_station_id = ui.radio_last_id = saved_station_id;
     ui.fixed_album_id = fixed_album_id;
     ui.music_prefs = music_load_prefs();
     if (fixed_album_id) album_rescan();
@@ -177,6 +191,7 @@ void app_main(void)
     uint64_t update_net_at = 0, battery_at = 0, next_frame_at = 0;
     unsigned music_prefs_seen = 0, music_prefs_saved = 0;
     uint64_t save_music_at = 0;
+    uint64_t retry_station_at = 0;
     time_t previous_clock = -1;
     bool last_eyes_animated = false, voice_open = false;
     AlarmClock alarm_clock = {0};
@@ -205,7 +220,7 @@ void app_main(void)
         bool key_event = xQueueReceive(events, &key, wait_ticks) == pdTRUE;
         uint64_t now = monotonic_ms();
         UiScreen previous_screen = ui.screen;
-        if (ui.screen == UI_CHIME && chime_preview_playing()) ui.idle_since = now;
+        if ((ui.screen == UI_CHIME && chime_preview_playing()) || ui.prompt_preview_active) ui.idle_since = now;
         const bool volume_was_open = ui.volume_overlay;
         const unsigned previous_volume = ui_volume(&ui);
         unsigned previous_code = ui.web_code;
@@ -258,6 +273,7 @@ void app_main(void)
         }
         if (ui.power != UI_NO_POWER_CHANGE) {
             chime_prompt_settings(0);
+            chime_prompt_preview_cancel();
             chime_update(0, UI_CHIME_OFF, 0, true, false, false);
             transition_power(ui.power);
         }
@@ -356,12 +372,28 @@ void app_main(void)
         chime_update(clock, ringing ? UI_CHIME_OFF : ui.prefs.chime, ui_volume(&ui),
                      play || local_play || ui.voice_active || alarm_level != 0,
                      ui.screen == UI_CHIME, ui.chime_preview);
+        if (!ui_prompt_preview_available(&ui) || !ui.prefs.volume) {
+            chime_prompt_preview_cancel();
+        } else if (ui.prompt_preview_toggle) {
+            if (chime_prompt_preview_active()) chime_prompt_preview_cancel();
+            else chime_prompt_preview_start(ui_reminder_text(&ui));
+        }
+        ui.prompt_preview_toggle = false;
+        ui_prompt_preview_feedback(&ui, chime_prompt_preview_active());
         if (boundary && prompt_enabled && ui.prefs.volume && ui.screen != UI_SPLASH && ui.screen != UI_OFF) {
             chime_prompt_queue(boundary, &prompts, prompt_due(&prompts, boundary), prompt_generation);
         }
         ui.chime_preview = false;
         radio_request(ui.radio_epoch, ui_radio_station(&ui), play, ui_volume(&ui));
         if (play) ui_radio_feedback(&ui, ui.radio_epoch, radio_feedback(ui.radio_epoch));
+        if (ui.radio_last_id != saved_station_id && now >= retry_station_at) {
+            const esp_err_t saved = save_last_station(ui.radio_last_id);
+            if (saved == ESP_OK) saved_station_id = ui.radio_last_id;
+            else {
+                ESP_LOGW(TAG, "Could not save last radio station: %s", esp_err_to_name(saved));
+                retry_station_at = now + 15000;
+            }
+        }
         voice_volume(ui_volume(&ui));
         const bool voice_should_open = ui.screen == UI_AI && !ringing;
         if (voice_open != voice_should_open) {

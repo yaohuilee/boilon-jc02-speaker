@@ -159,6 +159,16 @@ static const uint8_t *caption_glyph(const uint8_t *font, unsigned code)
     return font + index * FONT_HEIGHT * 2;
 }
 
+static int caption_width(const uint8_t *font, const char *text)
+{
+    int width = 0;
+    while (*text) {
+        const unsigned code = next_code(&text);
+        width += caption_glyph(font, code) ? 15 : find_glyph(code)->width;
+    }
+    return width;
+}
+
 static const char *font_line(uint16_t *frame, const uint8_t *font, const char *text,
                              int x, int right, int y, uint16_t color)
 {
@@ -184,6 +194,22 @@ static const char *font_line(uint16_t *frame, const uint8_t *font, const char *t
     }
     while (*text == ' ') ++text;
     return text;
+}
+
+static const char *caption_centered_line(uint16_t *frame, const uint8_t *font, const char *text,
+                                         int x, int width, int y, uint16_t color, bool last_line)
+{
+    while (*text == ' ') ++text;
+    const char *next = font_line(NULL, font, text, 0, width, 0, color);
+    const bool truncate = last_line && *next;
+    if (truncate) next = font_line(NULL, font, text, 0, width - caption_width(font, "..."), 0, color);
+    const char *end = next;
+    while (end > text && end[-1] == ' ') --end;
+    char line[MUSIC_TITLE_BYTES + 4];
+    snprintf(line, sizeof(line), "%.*s%s", (int)(end - text), text, truncate ? "..." : "");
+    const int left = x + (width - caption_width(font, line)) / 2;
+    font_line(frame, font, line, left, x + width, y, color);
+    return next;
 }
 
 static const char *caption_line(uint16_t *frame, const uint8_t *font, const char *text, int y)
@@ -425,25 +451,16 @@ static void carousel(uint16_t *frame, const Ui *ui, int height, const uint8_t *f
         int w = (int)(100 - distance * 31), h = (int)(113 - distance * 34);
         int x = 120 + (int)(sinf(offset * 0.78f) * 116) - w / 2;
         const int y = BOX_Y + (height - h) / 2;
-        if ((ui->screen == UI_LOCAL && item.target == UI_LOCAL) ||
-            (ui->screen == UI_RADIO && item.target == UI_RADIO)) {
+        if (ui->screen == UI_LOCAL || ui->screen == UI_RADIO) {
             const char *title = item.label;
             item.label = "";
             choice(frame, item, x, y, w, h, slot == 0, false);
-            const int top = y + (item.icon != ICON_NONE ? h / 2 + 5 : (h - FONT_HEIGHT) / 2);
             const uint16_t color = slot == 0 ? INK : TEXT;
-            if (item.icon == ICON_NONE) {
-                int width = 0;
-                for (const char *next = title; *next;) {
-                    const unsigned code = next_code(&next);
-                    width += caption_glyph(font, code) ? 15 : find_glyph(code)->width;
-                }
-                font_line(frame, font, title, x + (w - width) / 2, x + w, top, color);
-                continue;
-            }
-            const char *rest = font_line(frame, font, title, x + 6, x + w - 6, top, color);
-            if (top + 2 * FONT_HEIGHT + 1 <= y + h - 3) {
-                font_line(frame, font, rest, x + 6, x + w - 6, top + FONT_HEIGHT + 1, color);
+            const int top = y + (item.icon != ICON_NONE ? h / 2 + 8 : (h - FONT_HEIGHT) / 2);
+            const bool two_lines = item.icon != ICON_NONE && top + 2 * FONT_HEIGHT + 1 <= y + h - 4;
+            const char *rest = caption_centered_line(frame, font, title, x + 4, w - 8, top, color, !two_lines);
+            if (two_lines && *rest) {
+                caption_centered_line(frame, font, rest, x + 4, w - 8, top + FONT_HEIGHT + 1, color, true);
             }
         } else choice(frame, item, x, y, w, h, slot == 0, false);
     }
@@ -503,23 +520,24 @@ static void radio_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
         return;
     }
     if (ui_is_play_timer(ui, ui->focus)) {
-        center(frame, ui_play_timer_label(ui, summary, sizeof(summary)), 120, 209, 1, GOLD);
-        font_line(frame, font, "上键切换 · 长按音量", 54, 224, 230, GOLD);
+        const char *timer = ui_play_timer_label(ui, summary, sizeof(summary));
+        caption_centered_line(frame, font, timer, 20, 200, 209, GOLD, true);
+        caption_centered_line(frame, font, "上键切换 · 长按音量", 20, 200, 230, GOLD, true);
         return;
     }
     const RadioStation *station = ui_radio_station(ui);
     if (!station) font_line(frame, font, "在 Web 配置添加电台", 38, 220, 209, MUTED);
     else if (ui->radio == RADIO_STOPPED) center(frame, label[ui->radio], 120, 209, 1, MUTED);
     else {
-        const int status_x = 220 - measure(label[ui->radio], 1);
+        const int status_x = 220 - caption_width(font, label[ui->radio]);
         font_line(frame, font, station->name, 20, status_x - 9, 209, color[ui->radio]);
-        text_at(frame, label[ui->radio], status_x, 209, 1, color[ui->radio]);
+        font_line(frame, font, label[ui->radio], status_x, 220, 209, color[ui->radio]);
     }
     const char *action = "上键播放";
     if (ui->focus == ui_count(ui) - 1) action = "上键返回";
     else if (ui->radio != RADIO_STOPPED) action = ui->focus == (unsigned)ui->radio_station ? "上键停止" : "上键切台";
     snprintf(summary, sizeof(summary), "%s · 长按音量", action);
-    center(frame, summary, 120, 230, 1, GOLD);
+    caption_centered_line(frame, font, summary, 20, 200, 230, GOLD, true);
 }
 
 static void music_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
@@ -763,7 +781,30 @@ static void next_reminder(uint16_t *frame, const char *label, time_t utc, time_t
     center(frame, text, 120, y, 1, GOLD);
 }
 
-static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock, time_t local)
+static void standby_playback(uint16_t *frame, const Ui *ui, const uint8_t *font, const char *title)
+{
+    const int y = 268;
+    const unsigned remaining = ui_play_remaining_minutes(ui);
+    int right = 205;
+    rounded(frame, 24, y - 3, 192, 24, 9, PANEL, EDGE, OUTLINE);
+    icon(frame, ui->return_screen == UI_RADIO ? ICON_RADIO : ICON_MUSIC, 38, y + 9, 14, MINT);
+    if (remaining) {
+        char timer[24];
+        snprintf(timer, sizeof(timer), "剩 %u 分", remaining);
+        const int timer_x = right - caption_width(font, timer);
+        font_line(frame, font, timer, timer_x, right, y, GOLD);
+        right = timer_x - 6;
+    }
+    if (*font_line(NULL, font, title, 50, right, y, CREAM)) {
+        const int ellipsis_x = right - measure("...", 1);
+        font_line(frame, font, title, 50, ellipsis_x, y, CREAM);
+        text_at(frame, "...", ellipsis_x, y, 1, CREAM);
+    } else {
+        font_line(frame, font, title, 50, right, y, CREAM);
+    }
+}
+
+static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock, time_t local, bool playing)
 {
     static const char *const weekdays[] = {"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"};
     char date_text[48] = "等待网络授时";
@@ -774,17 +815,17 @@ static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock, ti
     if (ui->prefs.alarms) icon(frame, ICON_CLOCK, 91, 24, 18, GOLD);
     if (ui->prefs.chime) icon(frame, ICON_BELL, 120, 24, 18, GOLD);
     if (ui->prefs.prompts) icon(frame, ICON_SPEECH, 149, 24, 18, GOLD);
-    const int date_y = ui->prefs.analog ? 226 : 202;
+    const int date_y = ui->prefs.analog ? (playing ? 208 : 226) : 202;
     if (ui->prefs.analog) {
-        const int cy = 128;
+        const int cy = playing ? 115 : 128;
         circle(frame, 120, cy, 83, 2, OUTLINE);
         for (int tick = 0; tick < 12; ++tick) {
             float angle = tick * 0.523598776f;
             float sx = sinf(angle), sy = cosf(angle);
             line(frame, 120 + (int)(78 * sx), cy - (int)(78 * sy), 120 + (int)(72 * sx), cy - (int)(72 * sy), MUTED);
         }
-        center(frame, "12", 120, 59, 1, CREAM); center(frame, "3", 181, 119, 1, CREAM);
-        center(frame, "6", 120, 181, 1, CREAM); center(frame, "9", 59, 119, 1, CREAM);
+        center(frame, "12", 120, cy - 69, 1, CREAM); center(frame, "3", 181, cy - 9, 1, CREAM);
+        center(frame, "6", 120, cy + 53, 1, CREAM); center(frame, "9", 59, cy - 9, 1, CREAM);
         if (clock) {
             clock_hand(frame, cy, 41, (clock->tm_hour % 12) * 30 + clock->tm_min / 2.0f, CREAM);
             clock_hand(frame, cy, 57, clock->tm_min * 6 + clock->tm_sec / 10.0f, CREAM);
@@ -1004,10 +1045,16 @@ static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
     case UI_REMINDER:
         if (ui->reminder_source == UI_ALARMS) {
             alarm_info(frame, &ui->alarms.slots[ui->reminder_slot], data->caption_font, false);
-        } else prompt_info(frame, &ui->prompts.slots[ui->reminder_slot], data->caption_font);
+        } else {
+            prompt_info(frame, &ui->prompts.slots[ui->reminder_slot], data->caption_font);
+            const char *help = !ui->prefs.volume ? "系统音量为 0"
+                               : ui->prompt_preview_active ? "试听中 · 长按停止" : "长按上键试听";
+            font_line(frame, data->caption_font, help, 58, 226, 252, GOLD);
+        }
         if (ui->reminder_save_failed) font_line(frame, data->caption_font, "保存失败，请重试", 61, 224, 35, CORAL);
+        const int buttons_y = ui->reminder_source == UI_PROMPTS ? 218 : 224;
         for (unsigned i = 0; i < 2; ++i) {
-            choice(frame, ui_choice(ui, i, NULL, 0), 14 + i * 108, 224, 104, 32, ui->focus == i, false);
+            choice(frame, ui_choice(ui, i, NULL, 0), 14 + i * 108, buttons_y, 104, 32, ui->focus == i, false);
         }
         break;
     case UI_RESTART: case UI_SHUTDOWN:
@@ -1047,10 +1094,11 @@ void ui_render(uint16_t *frame, const Ui *ui, time_t utc, const UiDisplayData *d
         }
     }
     if (ui->screen == UI_OFF) return;
+    const char *playing = ui_standby_playback_title(ui);
     if (ui->screen == UI_SPLASH) {
         center(frame, "boilon", 120, 107, 3, CREAM);
         center(frame, "JC-02", 120, 169, 1, MUTED);
-    } else if (clock_screen) clock_view(frame, ui, clock, utc);
+    } else if (clock_screen) clock_view(frame, ui, clock, utc, playing != NULL);
     else if (ui->screen == UI_STANDBY_PHOTO) photo(frame, ui, data);
     else {
         draw_frame(frame, ui, clock, data->battery);
@@ -1060,4 +1108,5 @@ void ui_render(uint16_t *frame, const Ui *ui, time_t utc, const UiDisplayData *d
             else if (ui->screen == UI_LOCAL) music_summary(frame, ui, data->caption_font);
         } else content(frame, ui, data);
     }
+    if (playing) standby_playback(frame, ui, data->caption_font, playing);
 }

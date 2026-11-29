@@ -483,6 +483,21 @@ static void reminders_and_access(void)
     updated_prompts.slots[3].enabled = 0;
     ui_prompt_update(&ui, &updated_prompts);
     assert(!ui_reminder_enabled(&ui) && ui.prefs.prompts);
+    ui_set_signal(&ui, 0);
+    assert(ui_top_hold_available(&ui) && ui_prompt_preview_available(&ui));
+    const unsigned prefs_revision = ui.prefs_revision;
+    key(UI_CONFIRM_HOLD);
+    assert(ui.prompt_preview_toggle && !ui.reminder_toggle && ui.prefs_revision == prefs_revision);
+    assert(!ui_reminder_enabled(&ui) && ui.prefs.prompts);
+    ui.prompt_preview_toggle = false;
+    ui_prompt_preview_feedback(&ui, true);
+    snapshot("prompt-preview");
+    ui_alarm_ring(&ui, &alarms.slots[2], 2);
+    assert(!ui_prompt_preview_available(&ui));
+    ui_prompt_preview_feedback(&ui, false);
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_REMINDER && ui_prompt_preview_available(&ui));
+    ui_set_signal(&ui, 3);
     key(UI_NEXT);
     key(UI_CONFIRM);
     label("喝杯水，休息一会儿。");
@@ -725,14 +740,20 @@ static void playback_timers(void)
     assert(ui.play_until == radio_until);
     wait_ms(30000);
     assert(ui.screen == UI_STANDBY_CLOCK);
+    assert(!strcmp(ui_standby_playback_title(&ui), "中国之声") && ui_play_remaining_minutes(&ui) == 15);
+    ui.prefs.analog = 1;
+    ui_reminder_next(&ui, (AlarmOccurrence){.at = sample_time + 600}, (AlarmOccurrence){.at = sample_time + 900});
+    snapshot("standby-clock-playback");
     wait_ms((unsigned)(radio_until - now - 1));
-    assert(ui.radio != RADIO_STOPPED);
+    assert(ui.radio != RADIO_STOPPED && ui_play_remaining_minutes(&ui) == 1);
     wait_ms(1);
     assert(ui.screen == UI_STANDBY_CLOCK && ui.radio == RADIO_STOPPED && !ui.play_timer && !ui.play_until);
+    assert(!ui_standby_playback_title(&ui));
     key(UI_CONFIRM);
     open("返回", UI_HOME);
 
     open("本地音乐", UI_LOCAL);
+    ui.prefs.standby_photo = 1;
     const MusicCatalog catalog = {.state = MUSIC_READY, .count = 2, .ids = {15, 30},
                                   .titles = {"第一首", "第二首"}};
     ui_music_catalog(&ui, &catalog);
@@ -751,9 +772,46 @@ static void playback_timers(void)
     ui_music_feedback(&ui, MUSIC_FINISHED);
     assert(ui_music_playing(&ui) && ui.music_track == 1 && ui.play_until == music_until);
     wait_ms((unsigned)(music_until - now - 1));
-    assert(ui.screen == UI_STANDBY_CLOCK && ui_music_playing(&ui));
+    assert(ui.screen == UI_STANDBY_PHOTO && ui_music_playing(&ui));
+    assert(!strcmp(ui_standby_playback_title(&ui), "第二首") && ui_play_remaining_minutes(&ui) == 1);
+    snapshot("standby-photo-playback");
     wait_ms(1);
-    assert(ui.screen == UI_STANDBY_CLOCK && !ui_music_playing(&ui) && !ui.play_timer && !ui.play_until);
+    assert(ui.screen == UI_STANDBY_PHOTO && !ui_music_playing(&ui) && !ui.play_timer && !ui.play_until);
+    assert(!ui_standby_playback_title(&ui));
+}
+
+static void last_successful_radio_station(void)
+{
+    ui_init(&ui, NULL, now, 1);
+    wait_ms(1000);
+    ui_set_signal(&ui, 3);
+    open("收音机", UI_RADIO);
+    find("中国之声");
+    key(UI_CONFIRM);
+    const uint32_t epoch = ui.radio_epoch;
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
+    const uint32_t remembered = ui.radio_last_id;
+    assert(remembered == ui_radio_station(&ui)->id && remembered != 0);
+    find("音乐之声");
+    key(UI_CONFIRM);
+    ui_radio_feedback(&ui, epoch, RADIO_ONLINE);
+    ui_radio_feedback(&ui, ui.radio_epoch, RADIO_FAILED);
+    assert(ui.radio_last_id == remembered);
+
+    ui_init(&ui, NULL, now, 1);
+    ui.radio_station_id = ui.radio_last_id = remembered;
+    const RadioCatalog reordered = {.count = 3, .stations = {
+        radio_defaults.stations[2], radio_defaults.stations[0], radio_defaults.stations[1],
+    }};
+    ui_radio_catalog(&ui, &reordered);
+    wait_ms(1000);
+    open("收音机", UI_RADIO);
+    label("中国之声");
+    assert(ui.focus == 2 && ui.radio == RADIO_STOPPED);
+    const RadioCatalog removed = {.count = 1, .stations = {radio_defaults.stations[0]}};
+    ui_radio_catalog(&ui, &removed);
+    label("经济之声");
+    assert(ui.radio_last_id == 0 && ui.radio == RADIO_STOPPED);
 }
 
 int main(int argc, char **argv)
@@ -780,6 +838,7 @@ int main(int argc, char **argv)
     dialogue_and_power();
     alarm_volume_and_preview();
     playback_timers();
+    last_successful_radio_station();
     puts("JC-02 UI flows passed.");
     return 0;
 }

@@ -210,8 +210,25 @@ const char *ui_play_timer_label(const Ui *ui, char *buffer, size_t capacity)
 {
     if (!ui->play_timer) return "关闭";
     if (!ui->play_until) return with_unit(buffer, capacity, play_timer_minutes[ui->play_timer], "分钟");
-    snprintf(buffer, capacity, "剩余 %u 分钟", timer_remaining(ui->play_until, ui->now));
+    snprintf(buffer, capacity, "剩余 %u 分钟", ui_play_remaining_minutes(ui));
     return buffer;
+}
+
+unsigned ui_play_remaining_minutes(const Ui *ui)
+{
+    return timer_remaining(ui->play_until, ui->now);
+}
+
+const char *ui_standby_playback_title(const Ui *ui)
+{
+    if (ui->screen != UI_STANDBY_CLOCK && ui->screen != UI_STANDBY_PHOTO) return NULL;
+    if (ui->return_screen == UI_RADIO && ui->radio != RADIO_STOPPED) {
+        const RadioStation *station = ui_radio_station(ui);
+        return station ? station->name : NULL;
+    }
+    if (ui->return_screen == UI_LOCAL && ui_music_playing(ui) && ui->music_catalog &&
+        ui->music_track < ui->music_catalog->count) return ui->music_catalog->titles[ui->music_track];
+    return NULL;
 }
 
 UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
@@ -306,6 +323,19 @@ bool ui_reminder_enabled(const Ui *ui)
 {
     return ui->reminder_source == UI_ALARMS ? ui->alarms.slots[ui->reminder_slot].enabled
                                             : ui->prompts.slots[ui->reminder_slot].enabled;
+}
+
+bool ui_prompt_preview_available(const Ui *ui)
+{
+    return !ui->alarm_until && ui->screen == UI_REMINDER && ui->reminder_source == UI_PROMPTS &&
+           ui->prompts.slots[ui->reminder_slot].text[0];
+}
+
+void ui_prompt_preview_feedback(Ui *ui, bool active)
+{
+    if (ui->prompt_preview_active == active) return;
+    ui->prompt_preview_active = active;
+    ++ui->draw_revision;
 }
 
 int ui_reminder_slot(const Ui *ui, UiScreen screen, unsigned index)
@@ -428,7 +458,7 @@ bool ui_quick_volume_available(const Ui *ui)
 
 bool ui_top_hold_available(const Ui *ui)
 {
-    return ui_quick_volume_available(ui) ||
+    return ui_prompt_preview_available(ui) || ui_quick_volume_available(ui) ||
            (!ui->alarm_until && (ui->screen == UI_ALARM_VOLUME ||
             (ui->screen == UI_GALLERY && !ui->picking_photo && !ui->gallery_confirm)));
 }
@@ -542,12 +572,13 @@ void ui_radio_catalog(Ui *ui, const RadioCatalog *catalog)
                            ui->return_screen == UI_RADIO;
     ui->radio_catalog = catalog;
     ui->radio_station = 0;
+    bool remembered = false;
     for (unsigned i = 0; i < catalog->count; ++i) {
-        if (catalog->stations[i].id == ui->radio_station_id) {
-            ui->radio_station = i;
-            break;
-        }
+        const uint32_t id = catalog->stations[i].id;
+        if (id == ui->radio_station_id) ui->radio_station = i;
+        if (id == ui->radio_last_id) remembered = true;
     }
+    if (!remembered) ui->radio_last_id = 0;
     const RadioStation *selected = ui_radio_station(ui);
     ui->radio_station_id = selected ? selected->id : 0;
     if (ui->radio != RADIO_STOPPED) {
@@ -622,6 +653,7 @@ void ui_radio_feedback(Ui *ui, uint32_t epoch, UiRadio state)
     if (epoch != ui->radio_epoch || ui->radio == RADIO_STOPPED || ui->radio == RADIO_OFFLINE ||
         state == ui->radio || state == RADIO_STOPPED || state == RADIO_OFFLINE) return;
     ui->radio = state;
+    if (state == RADIO_ONLINE) ui->radio_last_id = ui->radio_station_id;
     ++ui->draw_revision;
 }
 
@@ -821,7 +853,9 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     }
     if (ui->power != UI_NO_POWER_CHANGE || ui->screen == UI_SPLASH) return;
     if (key == UI_CONFIRM_HOLD) {
-        if (ui->screen == UI_ALARM_VOLUME) {
+        if (ui_prompt_preview_available(ui)) {
+            ui->prompt_preview_toggle = true;
+        } else if (ui->screen == UI_ALARM_VOLUME) {
             ui->alarm_preview_until = ui->alarm_preview_until ? 0 : now + 3200;
             ++ui->draw_revision;
         } else if (ui->screen == UI_GALLERY && ui_top_hold_available(ui)) {
