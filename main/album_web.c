@@ -9,6 +9,7 @@
 
 #include "album.h"
 #include "esp_random.h"
+#include "web_ui.h"
 
 extern const char page_start[] asm("_binary_album_html_start");
 extern const char page_end[] asm("_binary_album_html_end");
@@ -43,9 +44,9 @@ static void headers(httpd_req_t *request)
 static esp_err_t page(httpd_req_t *request)
 {
     if (!may_access(request)) return denied(request);
-    headers(request);
-    httpd_resp_set_type(request, "text/html; charset=utf-8");
-    return httpd_resp_send(request, page_start, page_end - page_start);
+    if (web_ui_start(request, WEB_UI_ALBUM, "相册") != ESP_OK ||
+        httpd_resp_send_chunk(request, page_start, page_end - page_start) != ESP_OK) return ESP_FAIL;
+    return web_ui_end(request);
 }
 
 static esp_err_t script(httpd_req_t *request)

@@ -9,10 +9,17 @@ const mimeTypes = ["image/jpeg", "image/png", "image/gif"];
 const form = document.querySelector("#upload");
 const input = document.querySelector("#image");
 const preview = document.querySelector("#preview");
-const submit = form.querySelector("button");
+const submit = form.querySelector("[type=submit]");
+const selection = document.querySelector("#selection");
+const filename = document.querySelector("#filename");
+const dropZone = document.querySelector(".drop-zone");
+const lightbox = document.querySelector("#photo-dialog");
+const clearButton = document.querySelector("#clear");
+const quota = document.querySelector("#photo-quota");
 const notice = document.querySelector("#notice");
 const photos = document.querySelector("#photos");
-let previewUrl;
+let selectedFile, previewUrl;
+let uploading = false;
 let listRevision = 0;
 
 function canvas(width, height) {
@@ -141,38 +148,68 @@ async function request(url, options) {
     return response;
 }
 
+function feedback(message, tone = "info") {
+    notice.textContent = message;
+    notice.className = "notice " + tone;
+    notice.hidden = !message;
+}
+
 function item(id, name, revision) {
     const article = document.createElement("article");
+    article.className = "photo-card";
+    const open = document.createElement("button");
+    open.className = "photo-preview";
+    open.type = "button";
+    open.disabled = true;
+    open.setAttribute("aria-label", "预览 " + name);
+    open.textContent = "正在加载…";
     const image = document.createElement("img");
     image.alt = name;
+    const meta = document.createElement("div");
+    meta.className = "photo-meta";
     const label = document.createElement("p");
     label.textContent = name;
+    label.title = name;
     const remove = document.createElement("button");
     remove.type = "button";
+    remove.className = "btn danger";
+    remove.setAttribute("aria-label", "删除 " + name);
     remove.textContent = "删除";
     const url = "/album/item?id=" + id;
+    open.onclick = () => {
+        if (typeof lightbox.showModal !== "function") {
+            window.open(url, "_blank", "noopener");
+            return;
+        }
+        document.querySelector("#photo-title").textContent = name;
+        lightbox.querySelector("img").src = url;
+        lightbox.showModal();
+    };
     remove.onclick = async () => {
-        if (!confirm(`删除「${name}」？`)) return;
+        if (!await confirmAction(`删除「${name}」？`)) return;
         remove.disabled = true;
         try {
             await request(url, {method: "POST"});
-            notice.textContent = "照片已删除。";
+            feedback("照片已删除。", "success");
             await loadPhotos();
         } catch (error) {
-            notice.textContent = error.message;
+            feedback(error.message, "error");
         } finally {
             remove.disabled = false;
         }
     };
-    article.append(image, label, remove);
+    meta.append(label, remove);
+    article.append(open, meta);
     photos.append(article);
     return async () => {
         if (revision !== listRevision) return;
         image.src = url;
         try {
             await image.decode();
+            open.replaceChildren(image);
+            open.disabled = false;
         } catch {
-            image.alt = name + "（预览加载失败）";
+            open.textContent = "预览加载失败";
         }
     };
 }
@@ -183,8 +220,9 @@ async function loadPhotos() {
     const entries = (await response.text()).trimEnd().split("\n").filter(Boolean);
     if (revision !== listRevision) return;
     photos.replaceChildren();
+    quota.textContent = entries.length + " / 16 张";
     if (!entries.length) {
-        photos.textContent = "microSD 暂无上传的照片。";
+        emptyGallery("还没有上传的照片。");
         return;
     }
     const thumbnails = entries.map(entry => item(entry.slice(0, 8), entry.slice(9), revision));
@@ -192,38 +230,82 @@ async function loadPhotos() {
     for (const load of thumbnails) await load();
 }
 
-input.addEventListener("change", () => {
+function emptyGallery(message) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = message;
+    photos.replaceChildren(empty);
+}
+
+function selectFile(file) {
     URL.revokeObjectURL(previewUrl);
-    const file = input.files[0];
-    preview.hidden = !file;
-    if (file) {
-        previewUrl = URL.createObjectURL(file);
-        preview.src = previewUrl;
-    } else {
+    selectedFile = file;
+    selection.hidden = !file;
+    submit.disabled = !file || uploading;
+    if (!file) {
         preview.removeAttribute("src");
+        return;
     }
+    filename.textContent = file.name;
+    previewUrl = URL.createObjectURL(file);
+    preview.src = previewUrl;
+}
+
+input.addEventListener("change", () => {
+    selectFile(input.files[0]);
+    feedback("");
 });
+clearButton.onclick = () => {
+    form.reset();
+    selectFile(null);
+    feedback("");
+    input.focus();
+};
+dropZone.addEventListener("dragover", event => {
+    event.preventDefault();
+    if (!uploading) dropZone.classList.add("is-dragging");
+});
+dropZone.addEventListener("dragleave", event => {
+    if (!dropZone.contains(event.relatedTarget)) dropZone.classList.remove("is-dragging");
+});
+dropZone.addEventListener("drop", event => {
+    event.preventDefault();
+    dropZone.classList.remove("is-dragging");
+    if (uploading) return;
+    const [file, extra] = event.dataTransfer.files;
+    if (!file || extra) {
+        feedback("请一次拖入一张图片。", "error");
+        return;
+    }
+    form.reset();
+    selectFile(file);
+    feedback("");
+});
+lightbox.addEventListener("close", () => lightbox.querySelector("img").removeAttribute("src"));
 
 form.addEventListener("submit", async event => {
     event.preventDefault();
-    const file = input.files[0];
-    if (!file) return;
-    submit.disabled = input.disabled = true;
+    const file = selectedFile;
+    if (!file || uploading) return;
+    uploading = true;
+    submit.disabled = input.disabled = clearButton.disabled = true;
     try {
-        notice.textContent = "正在转换图片…";
+        feedback("正在转换图片…");
         await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
         const body = await encode(file);
-        notice.textContent = "正在写入 microSD…";
+        feedback("正在写入 microSD…");
         await request("/album", {method: "POST", body});
         form.reset();
-        input.dispatchEvent(new Event("change"));
-        notice.textContent = "照片已上传。";
+        selectFile(null);
+        feedback("照片已上传。", "success");
         await loadPhotos();
     } catch (error) {
-        notice.textContent = error.message;
+        feedback(error.message, "error");
     } finally {
-        submit.disabled = input.disabled = false;
+        uploading = false;
+        input.disabled = clearButton.disabled = false;
+        submit.disabled = !selectedFile;
     }
 });
 
-loadPhotos().catch(error => { notice.textContent = error.message; });
+loadPhotos().catch(error => emptyGallery(error.message));

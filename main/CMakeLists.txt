@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "app_main.c" "ui.c" "render.c" "network.c" "radio.c" "music.c" "chime.c" "chime_schedule.c" "local_tts.c"
+    SRCS "app_main.c" "ui.c" "render.c" "network.c" "web_ui.c" "radio.c" "music.c" "chime.c" "chime_schedule.c" "local_tts.c"
          "alarm_schedule.c" "alarm_store.c" "alarm_sound.c" "album.c" "album_web.c"
          "vendor/qrcodegen.c"
          "board/board.c" "board/audio.c" "board/sd_card.c" "board/esp_lcd_panel_gc9301.c"
@@ -12,6 +12,7 @@ idf_component_register(
                   app_update spi_flash esp_partition efuse esp_security mbedtls json fatfs esp_driver_sdmmc sdmmc
     EMBED_FILES "assets/alpine.rgb565" "assets/calendula.rgb565" "assets/orbit.rgb565"
                 "assets/caption_font.bin" "assets/chime_audio.bin" "web/album.html" "web/album.js" "vendor/gifuct.js"
+                "web/config.css" "web/config.js"
 )
 idf_build_get_property(build_dir BUILD_DIR)
 idf_build_get_property(python PYTHON)

@@ -1,39 +1,34 @@
-<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>JC-02 相册</title>
-<style>
-  :root { color: #202925; background: #f5f1e8; font: 1rem/1.55 system-ui, sans-serif; }
-  body { max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
-  h1 { margin: 0.3rem 0 1.25rem; }
-  a { color: #315c4f; }
-  form, article { background: #fffcf6; border: 1px solid #d7d0c0; border-radius: 0.65rem; padding: 1rem; }
-  form img { display: block; width: 8rem; height: 8rem; object-fit: contain; margin: 0.75rem 0; }
-  img[hidden] { display: none; }
-  input, button { font: inherit; }
-  input { max-width: 100%; margin: 0.35rem 0; }
-  button { border: 1px solid #315c4f; border-radius: 0.35rem; background: #315c4f; color: white; padding: 0.3rem 0.8rem; cursor: pointer; }
-  button:disabled { opacity: 0.55; cursor: default; }
-  #notice { min-height: 1.6em; }
-  #photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: 0.75rem; }
-  article img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; background: #ece7db; border-radius: 0.3rem; }
-  article p { overflow-wrap: anywhere; margin: 0.55rem 0; }
-  article button { color: #8f312b; border-color: #d9aaa1; background: transparent; }
-</style>
-<nav><a href="/">定时提醒</a></nav>
-<h1>JC-02 相册</h1>
-<form id="upload">
-  <label for="image">选择 JPEG、PNG 或 GIF</label><br>
-  <input type="file" id="image" accept="image/jpeg,image/png,image/gif,.jpg,.jpeg,.png,.gif" required>
-  <p>单张原图最大 2 MiB，GIF 最多 60 帧，microSD 相册最多存 16 张。</p>
-  <img id="preview" alt="待上传图片预览" hidden>
-  <button type="submit">上传到 microSD</button>
-</form>
-<p id="notice" role="status"></p>
-<h2>已上传的照片</h2>
-<div id="photos"></div>
-<noscript>请启用 JavaScript，浏览器需要转换图片供音箱显示。</noscript>
+<div class="page-head">
+    <div><h1>相册</h1><p class="muted">上传要在音箱相册和待机画面中显示的照片。</p></div>
+</div>
+<section class="panel">
+    <div class="panel-head">
+        <div><h2>上传照片</h2><p class="muted">JPEG、PNG 或 GIF。原图最大 2 MiB，GIF 最多 60 帧。</p></div>
+    </div>
+    <form id="upload" class="upload">
+        <label class="drop-zone">
+            <input type="file" id="image" accept="image/jpeg,image/png,image/gif,.jpg,.jpeg,.png,.gif">
+            <span class="btn">选择图片</span><small>也可以将一张图片拖到这里</small>
+        </label>
+        <div class="file-selection" id="selection" hidden>
+            <img id="preview" alt="待上传图片预览">
+            <span id="filename"></span>
+            <button type="button" class="btn" id="clear">移除</button>
+        </div>
+        <div class="actions"><button type="submit" class="btn primary" disabled>上传到 microSD</button></div>
+    </form>
+    <p id="notice" role="status" aria-live="polite" hidden></p>
+    <noscript><p class="notice info">请启用 JavaScript，浏览器需要转换图片供音箱显示。</p></noscript>
+</section>
+<section class="panel">
+    <div class="panel-head"><h2>已上传的照片</h2><span id="photo-quota" class="quota"></span></div>
+    <div id="photos"><p class="empty">正在读取 microSD 相册…</p></div>
+</section>
+<dialog id="photo-dialog" class="preview-dialog" aria-labelledby="photo-title">
+    <h2 id="photo-title">照片预览</h2>
+    <img alt="">
+    <form method="dialog" class="actions"><button class="btn" autofocus>关闭预览</button></form>
+</dialog>
+</main></div>
 <script src="/gifuct.js" defer></script>
 <script src="/album.js" defer></script>
-</html>

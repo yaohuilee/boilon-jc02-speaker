@@ -21,6 +21,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "vendor/qrcodegen.h"
+#include "web_ui.h"
 
 enum { WEB_PORT = 8080, MAX_QR_VERSION = 3, MAX_QR_SIZE = 29 };
 typedef struct { char ssid[33], password[65]; } NetworkCredentials;
@@ -199,18 +200,6 @@ static esp_err_t html(httpd_req_t *request, const char *content)
     return httpd_resp_sendstr(request, content);
 }
 
-static const char wifi_form[] =
-    "<!doctype html><meta name=viewport content='width=device-width, initial-scale=1'>"
-    "<h1>BOILON JC-02 配网</h1><form method=post action='/'>"
-    "<p><label>Wi-Fi 名称 <input name=ssid maxlength=32 required></label>"
-    "<p><label>Wi-Fi 密码 <input type=password name=password maxlength=64></label>"
-    "<p><button>连接</button></form>";
-static const char web_form[] =
-    "<!doctype html><meta name=viewport content='width=device-width, initial-scale=1'>"
-    "<h1>BOILON JC-02 Web 配置</h1><form method=post action='/'>"
-    "<p><label>六位登录码 <input name=code inputmode=numeric pattern='[0-9]{6}' maxlength=6 required></label>"
-    "<p><button>登录</button></form>";
-
 static bool web_signed_in(httpd_req_t *request)
 {
     char cookies[256];
@@ -225,150 +214,11 @@ static bool web_signed_in(httpd_req_t *request)
     return false;
 }
 
-static void escape_name(char *out, const char *name)
-{
-    while (*name) {
-        const char *entity = NULL;
-        switch (*name) {
-        case '&': entity = "&amp;"; break;
-        case '<': entity = "&lt;"; break;
-        case '>': entity = "&gt;"; break;
-        case '"': entity = "&quot;"; break;
-        case '\'': entity = "&#39;"; break;
-        }
-        if (entity) {
-            strcpy(out, entity);
-            out += strlen(entity);
-        } else *out++ = *name;
-        ++name;
-    }
-    *out = 0;
-}
-
-static const char *const day_keys[] = {"mo", "tu", "we", "th", "fr", "sa", "su"};
-static const char *const day_labels[] = {"一", "二", "三", "四", "五", "六", "日"};
-
-static esp_err_t day_fields(httpd_req_t *request, unsigned days)
-{
-    char field[128];
-    for (unsigned day = 0; day < 7; ++day) {
-        snprintf(field, sizeof(field), "<label><input type=checkbox name=%s value=1%s>周%s</label> ",
-                 day_keys[day], days & (1u << day) ? " checked" : "", day_labels[day]);
-        if (httpd_resp_sendstr_chunk(request, field) != ESP_OK) return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
-static esp_err_t rule_buttons(httpd_req_t *request, bool exists)
-{
-    return httpd_resp_sendstr_chunk(request, exists
-        ? "</fieldset><button name=action value=save>保存</button> "
-          "<button name=action value=delete formnovalidate>删除</button></form>"
-        : "</fieldset><button name=action value=save>添加</button></form>");
-}
-
-static esp_err_t alarm_form(httpd_req_t *request, const Alarm *alarm, unsigned slot, unsigned revision)
-{
-    char name[(ALARM_NAME_BYTES - 1) * 6 + 1];
-    char chunk[900], date[11];
-    const bool exists = alarm_exists(alarm);
-    escape_name(name, alarm->name);
-    alarm_date_format(alarm->date, date);
-    snprintf(chunk, sizeof(chunk),
-             "<form method=post action='/'><input type=hidden name=slot value=%u>"
-             "<input type=hidden name=rev value=%u><h2>%s</h2>"
-             "<label>名称 <input name=name value=\"%s\" maxlength=32 required></label> "
-             "<label>响铃时间 <input type=time name=time value='%02u:%02u' required></label> "
-             "<label><input type=checkbox name=enabled value=1%s>启用</label>"
-             "<p><label>一次性日期 <input type=date name=date value='%s' min='2023-01-01' max='2099-12-31'></label></p>"
-             "<fieldset><legend>未指定日期时按星期重复</legend>",
-             slot, revision, exists ? "编辑闹钟" : "新增闹钟", name,
-             exists ? alarm->hour : 7u, exists ? alarm->minute : 30u,
-             !exists || alarm->enabled ? " checked" : "", date);
-    if (httpd_resp_sendstr_chunk(request, chunk) != ESP_OK ||
-        day_fields(request, !exists || alarm->date ? ALARM_DAILY : alarm->days) != ESP_OK) return ESP_FAIL;
-    return rule_buttons(request, exists);
-}
-
-static esp_err_t prompt_form(httpd_req_t *request, const Prompt *prompt, unsigned slot, unsigned revision)
-{
-    const bool exists = prompt->days != 0;
-    const unsigned start = exists ? prompt->start : 9 * 60;
-    char chunk[560];
-    snprintf(chunk, sizeof(chunk),
-             "<form method=post action='/'><input type=hidden name=kind value=prompt>"
-             "<input type=hidden name=slot value=%u><input type=hidden name=rev value=%u><h3>%s</h3>"
-             "<label>提示文字 <textarea name=name rows=3 maxlength=96 required dir=auto>",
-             slot, revision, exists ? "编辑提示" : "新增提示");
-    if (httpd_resp_sendstr_chunk(request, chunk) != ESP_OK) return ESP_FAIL;
-    char escaped[(PROMPT_TEXT_BYTES - 1) * 6 + 1];
-    escape_name(escaped, prompt->text);
-    if (*escaped && httpd_resp_sendstr_chunk(request, escaped) != ESP_OK) return ESP_FAIL;
-    snprintf(chunk, sizeof(chunk),
-             "</textarea></label><p><label>开始 <input type=time name=time value='%02u:%02u' required></label> "
-             "<label>结束 <input type=time name=end value='%02u:%02u'></label> "
-             "<label>间隔（分钟） <input type=number name=interval min=0 max=1439 value=%u></label></p>"
-             "<label><input type=checkbox name=enabled value=1%s>启用</label>"
-             "<fieldset><legend>重复星期</legend>",
-             start / 60, start % 60,
-             prompt->interval ? (unsigned)prompt->end / 60 : 18u,
-             prompt->interval ? (unsigned)prompt->end % 60 : 0u, (unsigned)prompt->interval,
-             !exists || prompt->enabled ? " checked" : "");
-    if (httpd_resp_sendstr_chunk(request, chunk) != ESP_OK ||
-        day_fields(request, exists ? prompt->days : ALARM_DAILY) != ESP_OK) return ESP_FAIL;
-    return rule_buttons(request, exists);
-}
-
-static esp_err_t show_rules(httpd_req_t *request)
-{
-    AlarmList list;
-    const unsigned revision = alarm_store_read(&list, 0);
-    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(request, "X-Frame-Options", "DENY");
-    httpd_resp_set_type(request, "text/html; charset=utf-8");
-    if (httpd_resp_sendstr_chunk(request,
-        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'>"
-        "<title>JC-02 定时提醒</title><style>body{max-width:42rem;margin:2rem auto;padding:0 1rem;"
-        "font:1rem/1.5 system-ui}form{border:1px solid #adadad;border-radius:.6rem;padding:1rem;margin:1rem 0}"
-        "fieldset{margin:.8rem 0}textarea{display:block;width:min(30rem,70vw)}"
-        "button,input,textarea{font:inherit}button{padding:.2rem .8rem}label{display:inline-block}</style>"
-        "<h1>JC-02 定时提醒</h1><nav><a href='#alarms'>闹钟</a> · <a href='#prompts'>语音提示</a> · <a href='/album'>相册</a></nav>"
-        "<p>均按北京时间。请在音箱的「系统设置」打开对应总开关。</p>"
-        "<h2 id=alarms>闹钟</h2><p>最多 8 组。名称最多 32 个 UTF-8 字节（约 10 个汉字）。"
-        "填日期时只在当天响铃；日期留空时，请勾选至少一个星期。</p>") != ESP_OK) return ESP_FAIL;
-    unsigned free_slot = ALARM_LIMIT;
-    for (unsigned slot = 0; slot < ALARM_LIMIT; ++slot) {
-        if (alarm_exists(&list.slots[slot])) {
-            if (alarm_form(request, &list.slots[slot], slot, revision) != ESP_OK) return ESP_FAIL;
-        } else if (free_slot == ALARM_LIMIT) free_slot = slot;
-    }
-    if (free_slot < ALARM_LIMIT && alarm_form(request, &list.slots[free_slot], free_slot, revision) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    if (httpd_resp_sendstr_chunk(request,
-        "<h2 id=prompts>语音提示</h2><p>最多 8 组。文字最多 96 个 UTF-8 字节（约 32 个汉字）。"
-        "间隔为 0 时只在开始时间播报；大于 0 时从开始播到结束。结束早于开始时跨午夜，星期按开始那天计算。</p>") != ESP_OK) {
-        return ESP_FAIL;
-    }
-    PromptList prompts;
-    const unsigned prompts_revision = prompt_store_read(&prompts, 0);
-    free_slot = PROMPT_LIMIT;
-    for (unsigned slot = 0; slot < PROMPT_LIMIT; ++slot) {
-        if (prompts.slots[slot].days) {
-            if (prompt_form(request, &prompts.slots[slot], slot, prompts_revision) != ESP_OK) return ESP_FAIL;
-        } else if (free_slot == PROMPT_LIMIT) free_slot = slot;
-    }
-    if (free_slot < PROMPT_LIMIT && prompt_form(request, &prompts.slots[free_slot], free_slot, prompts_revision) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    return httpd_resp_sendstr_chunk(request, NULL);
-}
-
 static esp_err_t get_page(httpd_req_t *request)
 {
     if (!is_local_endpoint(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
-    if (service == UI_WEB && web_signed_in(request)) return show_rules(request);
-    return html(request, service == UI_WIFI ? wifi_form : web_form);
+    if (service == UI_WEB && web_signed_in(request)) return web_ui_rules(request);
+    return web_ui_entry(request, service == UI_WIFI, NULL);
 }
 
 static bool receive_form(httpd_req_t *request, char *body, size_t capacity)
@@ -424,8 +274,7 @@ static esp_err_t submit_wifi(httpd_req_t *request, char *body)
         return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi name or password");
     }
     xQueueOverwrite(submissions, &credentials);
-    return html(request, "<meta charset=utf-8><p>正在尝试连接。Wi-Fi 图标亮起后，按音箱上键返回。</p>"
-                         "<a href='/'>重新输入</a>");
+    return web_ui_notice(request, "正在尝试连接", "音箱的 Wi-Fi 图标亮起后，按机身上键返回。", "/");
 }
 
 static esp_err_t submit_web(httpd_req_t *request, const char *body)
@@ -434,14 +283,14 @@ static esp_err_t submit_web(httpd_req_t *request, const char *body)
     if (current != last_pin) { last_pin = current; attempts = 0; }
     if (!current || attempts >= 5) {
         httpd_resp_set_status(request, "429 Too Many Requests");
-        return html(request, "<meta charset=utf-8><p>请等待屏幕上的下一组登录码。</p><a href='/'>返回</a>");
+        return web_ui_entry(request, false, "请等待屏幕上的下一组登录码。");
     }
     char expected[16];
     snprintf(expected, sizeof(expected), "code=%06u", current);
     if (strcmp(body, expected) || atomic_load(&pin) != current) {
         ++attempts;
         httpd_resp_set_status(request, "401 Unauthorized");
-        return html(request, "<meta charset=utf-8><p>登录码有误或已更新。</p><a href='/'>返回</a>");
+        return web_ui_entry(request, false, "登录码有误或已更新，请查看音箱屏幕。");
     }
     uint32_t token[4];
     esp_fill_random(token, sizeof(token));
@@ -502,10 +351,11 @@ static esp_err_t submit_rule(httpd_req_t *request, char *body)
         else if (!strcmp(field, "kind")) speech = !strcmp(value, "prompt");
         else if (!strcmp(value, "1")) {
             for (unsigned day = 0; day < 7; ++day) {
-                if (!strcmp(field, day_keys[day])) days |= 1u << day;
+                if (!strcmp(field, web_day_keys[day])) days |= 1u << day;
             }
         }
     }
+    const char *back = speech ? "/#prompts" : "/#alarms";
     const bool deleting = !strcmp(action, "delete");
     const int start = form_time(at), end = form_time(until);
     const uint16_t one_time = alarm_date_parse(date);
@@ -520,21 +370,23 @@ static esp_err_t submit_rule(httpd_req_t *request, char *body)
         strcmp(action, "save") || start < 0 || (speech
             ? interval >= 1440 || !prompt_valid(&prompt) : (*date && !one_time) || !alarm_valid(&alarm))))) {
         httpd_resp_set_status(request, "400 Bad Request");
-        return html(request, "<meta charset=utf-8><p>请检查日期、时间、星期和文字长度。语音提示请使用普通话文字或数字。</p>"
-                             "<a href='/'>返回配置</a>");
+        return web_ui_notice(request, "请检查填写内容",
+                             "请检查日期、时间、星期和文字长度。语音提示请使用普通话文字或数字。", back);
     }
     const esp_err_t result = speech ? prompt_store_save(revision, slot, deleting ? NULL : &prompt)
                                     : alarm_store_save(revision, slot, deleting ? NULL : &alarm);
     if (result == ESP_ERR_INVALID_STATE) {
         httpd_resp_set_status(request, "409 Conflict");
-        return html(request, "<meta charset=utf-8><p>配置已被修改，请刷新后重试。</p><a href='/'>返回配置</a>");
+        return web_ui_notice(request, "配置已更新", "请返回查看当前设置后重试。", back);
     }
     if (result != ESP_OK) {
         ESP_LOGW(TAG, "Could not save reminder rule: %s", esp_err_to_name(result));
         httpd_resp_set_status(request, "500 Internal Server Error");
-        return html(request, "<meta charset=utf-8><p>配置保存失败。</p><a href='/'>返回配置</a>");
+        return web_ui_notice(request, "保存失败", "设备暂时无法保存这条提醒，请稍后重试。", back);
     }
-    httpd_resp_set_hdr(request, "Location", speech ? "/#prompts" : "/#alarms");
+    const char *location = deleting ? (speech ? "/?result=prompt-deleted#prompts" : "/?result=alarm-deleted#alarms")
+                                    : (speech ? "/?result=prompt-saved#prompts" : "/?result=alarm-saved#alarms");
+    httpd_resp_set_hdr(request, "Location", location);
     httpd_resp_set_status(request, "303 See Other");
     return html(request, "");
 }
@@ -553,7 +405,7 @@ static esp_err_t post_page(httpd_req_t *request)
     if (!strncmp(body, "code=", 5)) return submit_web(request, body);
     if (web_signed_in(request)) return submit_rule(request, body);
     httpd_resp_set_status(request, "401 Unauthorized");
-    return html(request, "<meta charset=utf-8><p>请重新登录。</p><a href='/'>返回</a>");
+    return web_ui_entry(request, false, "登录会话已结束，请重新登录。");
 }
 
 static void stop_server(void)
@@ -595,6 +447,12 @@ static bool album_authorized(httpd_req_t *request)
     return service == UI_WEB && is_local_endpoint(request) && web_signed_in(request);
 }
 
+static esp_err_t get_web_asset(httpd_req_t *request)
+{
+    if (!is_local_endpoint(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    return web_ui_asset(request);
+}
+
 static bool start_server(UiScreen screen, int port, uint32_t address)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -605,15 +463,20 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     config.lru_purge_enable = true;
     if (screen == UI_WEB) {
         config.stack_size = 8192;
-        config.max_uri_handlers = 9;
+        config.max_uri_handlers = 11;
+        config.max_open_sockets = 5;
     }
     service = screen;
     atomic_store(&local_address, address);
     const httpd_uri_t get = {.uri = "/", .method = HTTP_GET, .handler = get_page};
     const httpd_uri_t post = {.uri = "/", .method = HTTP_POST, .handler = post_page};
+    const httpd_uri_t css = {.uri = "/config.css", .method = HTTP_GET, .handler = get_web_asset};
+    const httpd_uri_t js = {.uri = "/config.js", .method = HTTP_GET, .handler = get_web_asset};
     if (httpd_start(&server, &config) != ESP_OK ||
         httpd_register_uri_handler(server, &get) != ESP_OK ||
         httpd_register_uri_handler(server, &post) != ESP_OK ||
+        httpd_register_uri_handler(server, &css) != ESP_OK ||
+        httpd_register_uri_handler(server, &js) != ESP_OK ||
         (screen == UI_WEB && album_web_register(server, album_authorized) != ESP_OK)) {
         stop_server();
         return false;
