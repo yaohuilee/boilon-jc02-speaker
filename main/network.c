@@ -22,6 +22,7 @@
 #include "lwip/sockets.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "music_web.h"
 #include "radio.h"
 #include "radio_store.h"
 #include "time_sync.h"
@@ -684,7 +685,7 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     config.lru_purge_enable = true;
     if (screen == UI_WEB) {
         config.stack_size = 10240;
-        config.max_uri_handlers = 18;
+        config.max_uri_handlers = 23;
         config.max_open_sockets = 5;
     }
     service = screen;
@@ -704,6 +705,7 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
         httpd_register_uri_handler(server, &css) != ESP_OK ||
         httpd_register_uri_handler(server, &js) != ESP_OK ||
         (screen == UI_WEB && (album_web_register(server, config_authorized) != ESP_OK ||
+                              music_web_register(server, config_authorized) != ESP_OK ||
                               httpd_register_uri_handler(server, &radio_get) != ESP_OK ||
                               httpd_register_uri_handler(server, &radio_post) != ESP_OK ||
                               httpd_register_uri_handler(server, &time_get) != ESP_OK ||

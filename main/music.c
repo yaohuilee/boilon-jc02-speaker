@@ -1,12 +1,9 @@
 #include "music.h"
 
-#include <dirent.h>
-#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #include "board/audio.h"
 #include "board/sd_card.h"
@@ -15,18 +12,17 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mp3_dec.h"
-#include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "music_files.h"
 #include "nvs.h"
 
 enum {
-    PATH_BYTES = 1024, MAX_DEPTH = 8, INPUT_BYTES = 8192,
+    INPUT_BYTES = 8192,
     MP3_FRAME_SAMPLES = 1152, OUTPUT_FRAMES = 7104, WRITE_FRAMES = BOARD_AUDIO_RADIO_HZ / 100,
     FADE_FRAMES = WRITE_FRAMES * 2, SILENCE_BLOCKS = BOARD_AUDIO_MUSIC_QUEUE_MS / 10,
 };
 static const char *const TAG = "jc02-music";
-static const char mount_path[] = SD_CARD_PATH;
 
 typedef struct {
     uint32_t session, epoch;
@@ -34,8 +30,7 @@ typedef struct {
     unsigned volume;
 } Request;
 typedef struct {
-    char paths[MUSIC_TRACK_LIMIT][PATH_BYTES];
-    char directory[PATH_BYTES];
+    MusicFiles files;
     MusicCatalog catalog;
     uint8_t input[INPUT_BYTES];
     int16_t decoded[MP3_FRAME_SAMPLES * 2], output[OUTPUT_FRAMES * 2];
@@ -166,40 +161,9 @@ static bool playing(Request request, unsigned *volume)
     return current.session == request.session && current.epoch == request.epoch && current.track == request.track;
 }
 
-static bool scan_folder(uint32_t session, size_t length, unsigned depth)
+static bool scan_requested(void *context)
 {
-    DIR *dir = opendir(buffers->directory);
-    if (!dir) return false;
-    bool ok = true;
-    while (buffers->catalog.count < MUSIC_TRACK_LIMIT && request_now().session == session) {
-        errno = 0;
-        const struct dirent *entry = readdir(dir);
-        if (!entry) {
-            ok = errno == 0;
-            break;
-        }
-        if (entry->d_name[0] == '.') continue;
-        const size_t name_size = strlen(entry->d_name);
-        if (length + name_size + 2 > PATH_BYTES) continue;
-        char *path = buffers->directory;
-        path[length] = '/';
-        memcpy(path + length + 1, entry->d_name, name_size + 1);
-        const size_t full_length = length + name_size + 1;
-        if (entry->d_type == DT_DIR) {
-            if (depth < MAX_DEPTH && !scan_folder(session, full_length, depth + 1)) ok = false;
-        } else if (entry->d_type == DT_REG && name_size > 4 && !strcasecmp(path + full_length - 4, ".mp3")) {
-            memcpy(buffers->paths[buffers->catalog.count++], path, full_length + 1);
-        }
-        path[length] = 0;
-        if (!ok) break;
-    }
-    closedir(dir);
-    return ok;
-}
-
-static int compare_paths(const void *a, const void *b)
-{
-    return strcmp(a, b);
+    return request_now().session == *(const uint32_t *)context;
 }
 
 static void scan_card(uint32_t session, bool *mounted_card)
@@ -209,14 +173,12 @@ static void scan_card(uint32_t session, bool *mounted_card)
     const esp_err_t mounted = sd_card_acquire();
     *mounted_card = mounted == ESP_OK;
     if (mounted == ESP_OK) {
-        strcpy(buffers->directory, mount_path);
-        if (scan_folder(session, strlen(mount_path), 0)) {
+        if (music_files_scan(&buffers->files, scan_requested, &session)) {
             buffers->catalog.state = MUSIC_READY;
-            qsort(buffers->paths, buffers->catalog.count, sizeof(buffers->paths[0]), compare_paths);
+            buffers->catalog.count = buffers->files.count;
             for (unsigned i = 0; i < buffers->catalog.count; ++i) {
-                const char *path = buffers->paths[i] + strlen(mount_path);
-                const uint32_t id = esp_rom_crc32_le(0, (const uint8_t *)path, strlen(path));
-                buffers->catalog.ids[i] = id ? id : UINT32_MAX;
+                const char *path = buffers->files.paths[i];
+                buffers->catalog.ids[i] = music_file_id(path);
                 const char *name = strrchr(path, '/') + 1;
                 size_t size = strlen(name) - 4;
                 if (size >= MUSIC_TITLE_BYTES) {
@@ -401,9 +363,57 @@ static bool write_pcm(Request request, MusicOutput *output, esp_ae_rate_cvt_hand
     return true;
 }
 
+static bool mp3_info_valid(esp_audio_simple_dec_handle_t decoder, uint32_t decoded,
+                           esp_audio_simple_dec_info_t *info)
+{
+    return esp_audio_simple_dec_get_info(decoder, info) == ESP_AUDIO_ERR_OK &&
+           info->bits_per_sample == 16 && info->channel >= 1 && info->channel <= 2 &&
+           info->sample_rate >= 8000 && info->sample_rate <= BOARD_AUDIO_RADIO_HZ &&
+           decoded % (info->channel * sizeof(int16_t)) == 0;
+}
+
+esp_err_t music_check_mp3(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return ESP_FAIL;
+    esp_err_t result = ESP_ERR_NOT_SUPPORTED;
+    uint8_t *buffer = heap_caps_malloc(INPUT_BYTES + sizeof(buffers->decoded), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    esp_audio_simple_dec_handle_t decoder = NULL;
+    esp_audio_simple_dec_cfg_t config = {.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3};
+    const long end = audio_end(file);
+    const long start = end > 0 && skip_id3(file) ? ftell(file) : -1;
+    if (!buffer) result = ESP_ERR_NO_MEM;
+    else if (start >= 0 && start < end && esp_audio_simple_dec_open(&config, &decoder) == ESP_AUDIO_ERR_OK) {
+        long remaining = end - start;
+        for (unsigned block = 0; block < 4 && remaining > 0 && result == ESP_ERR_NOT_SUPPORTED; ++block) {
+            const size_t length = remaining < INPUT_BYTES ? (size_t)remaining : INPUT_BYTES;
+            if (fread(buffer, 1, length, file) != length) break;
+            remaining -= length;
+            esp_audio_simple_dec_raw_t raw = {.buffer = buffer, .len = length, .eos = remaining == 0};
+            while (raw.len) {
+                esp_audio_simple_dec_out_t out = {.buffer = buffer + INPUT_BYTES, .len = sizeof(buffers->decoded)};
+                raw.consumed = 0;
+                if (esp_audio_simple_dec_process(decoder, &raw, &out) != ESP_AUDIO_ERR_OK ||
+                    raw.consumed > raw.len || (!raw.consumed && !out.decoded_size)) break;
+                if (out.decoded_size) {
+                    esp_audio_simple_dec_info_t info;
+                    if (mp3_info_valid(decoder, out.decoded_size, &info)) result = ESP_OK;
+                    break;
+                }
+                raw.buffer += raw.consumed;
+                raw.len -= raw.consumed;
+            }
+        }
+    }
+    if (decoder) esp_audio_simple_dec_close(decoder);
+    free(buffer);
+    fclose(file);
+    return result;
+}
+
 static MusicPlayback play_file(Request request, MusicOutput *output)
 {
-    FILE *file = fopen(buffers->paths[request.track], "rb");
+    FILE *file = fopen(buffers->files.paths[request.track], "rb");
     if (!file) return MUSIC_FAILED;
     esp_audio_simple_dec_cfg_t config = {.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3};
     esp_audio_simple_dec_handle_t decoder = NULL;
@@ -433,10 +443,7 @@ static MusicPlayback play_file(Request request, MusicOutput *output)
             raw.len -= raw.consumed;
             if (!out.decoded_size) continue;
             esp_audio_simple_dec_info_t info;
-            if (esp_audio_simple_dec_get_info(decoder, &info) != ESP_AUDIO_ERR_OK ||
-                info.bits_per_sample != 16 || info.channel < 1 || info.channel > 2 ||
-                info.sample_rate < 8000 || info.sample_rate > BOARD_AUDIO_RADIO_HZ ||
-                out.decoded_size % (info.channel * sizeof(int16_t))) {
+            if (!mp3_info_valid(decoder, out.decoded_size, &info)) {
                 ok = false;
                 break;
             }

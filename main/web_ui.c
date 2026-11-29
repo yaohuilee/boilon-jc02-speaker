@@ -50,6 +50,10 @@ esp_err_t web_ui_start(httpd_req_t *request, WebUiPage page, const char *title)
         ? "<a href=/radio aria-current=page>"
         : "<a href=/radio>") != ESP_OK) return ESP_FAIL;
     if (chunk(request, "<span class='nav-icon icon-radio' aria-hidden=true></span>电台</a>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, page == WEB_UI_MUSIC
+        ? "<a href=/music aria-current=page>"
+        : "<a href=/music>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, "<span class='nav-icon icon-music' aria-hidden=true></span>本地音乐</a>") != ESP_OK) return ESP_FAIL;
     if (chunk(request, page == WEB_UI_TIME
         ? "<a href=/time aria-current=page>"
         : "<a href=/time>") != ESP_OK) return ESP_FAIL;
@@ -512,5 +516,25 @@ esp_err_t web_ui_device(httpd_req_t *request, const WebDeviceStatus *status)
              *version ? version : "暂不可用", signal, status->ipv4 ? status->ipv4 : "暂不可用",
              battery, days, hours, minutes, seconds);
     if (chunk(request, line) != ESP_OK) return ESP_FAIL;
+    return web_ui_end(request);
+}
+
+esp_err_t web_ui_music(httpd_req_t *request)
+{
+    if (web_ui_start(request, WEB_UI_MUSIC, "本地音乐") != ESP_OK ||
+        chunk(request, "<div class=page-head><h1>本地音乐</h1></div>"
+                       "<section class=panel><div class=panel-head><div><h2>上传 MP3</h2>"
+                       "<p class=muted>文件保存到 microSD 的 Music 目录。每首最多 16 MiB。</p></div></div>"
+                       "<form class=stack data-music-upload><label class=field>MP3 文件"
+                       "<input type=file accept='.mp3,audio/mpeg' multiple required></label>"
+                       "<div class=actions><button type=submit class='btn primary' disabled>上传到 microSD</button></div>"
+                       "<progress max=100 value=0 aria-label='上传进度' hidden></progress></form>"
+                       "<p class=notice data-music-notice role=status hidden></p></section>"
+                       "<section class=panel><div class=panel-head><div><h2>曲目列表</h2>"
+                       "<p class=muted>与机身的扫描顺序一致，最多显示 64 首。</p></div>"
+                       "<button type=button class=btn data-music-refresh disabled>刷新列表</button></div>"
+                       "<p class=empty data-music-empty>正在读取 microSD 曲目…</p><div data-music-files></div>"
+                       "<noscript><p class=muted>请启用 JavaScript 以管理曲目。</p></noscript></section>"
+                       "</main></div><script src=/music.js defer></script>") != ESP_OK) return ESP_FAIL;
     return web_ui_end(request);
 }

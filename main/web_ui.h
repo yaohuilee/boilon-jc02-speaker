@@ -6,7 +6,8 @@
 
 extern const char *const web_day_keys[7];
 
-typedef enum { WEB_UI_LOGIN, WEB_UI_WIFI, WEB_UI_RULES, WEB_UI_ALBUM, WEB_UI_RADIO, WEB_UI_TIME, WEB_UI_DEVICE } WebUiPage;
+typedef enum { WEB_UI_LOGIN, WEB_UI_WIFI, WEB_UI_RULES, WEB_UI_ALBUM, WEB_UI_RADIO, WEB_UI_TIME,
+               WEB_UI_DEVICE, WEB_UI_MUSIC } WebUiPage;
 
 typedef struct {
     const char *version, *ipv4;
@@ -23,4 +24,5 @@ esp_err_t web_ui_rules(httpd_req_t *request);
 esp_err_t web_ui_radio(httpd_req_t *request);
 esp_err_t web_ui_time(httpd_req_t *request);
 esp_err_t web_ui_device(httpd_req_t *request, const WebDeviceStatus *status);
+esp_err_t web_ui_music(httpd_req_t *request);
 esp_err_t web_ui_asset(httpd_req_t *request);

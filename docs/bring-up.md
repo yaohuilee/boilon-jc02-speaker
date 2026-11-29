@@ -266,3 +266,18 @@ ESP-IDF 5.5.3 正式版和 USB 调试版均编译通过。主机界面测试覆�
 | 《集合啦！动物森友会》Welcome Horizons | Nintendo Sound Team，用户提供的 OGG。 |
 
 本地记录位于 `build/music-modes-device-behavior-results.log`、`build/music-add-ogg-transfer-results.log`、`build/music-add-ogg-final-flash.log` 和 `build/music-add-ogg-final-results.log`。
+
+### 2026-11-29 Web 本地音乐管理验收
+
+ESP-IDF 5.5.3 正式版和 USB 调试版均编译通过。调试镜像写入样机应用分区并通过校验。主机测试覆盖递归扫描、手机与桌面布局，以及上传中断后清理临时文件、无效文件拒绝、重命名和删除确认。
+
+| 实机项目 | 方式和结果 |
+| --- | --- |
+| 手机扫码与原有曲目 | 用手机自带浏览器扫机身二维码，输入六位码进入「本地音乐」。现场确认《致爱丽丝》、肖邦《E 小调前奏曲》、Ground Theme 和 Welcome Horizons 均显示正常。 |
+| 批量上传 MP3 | 电脑以手机尺寸的 Chrome 连接实机，一次选中三首临时 MP3。上传完成后，网页在 `Music` 目录列出三首新曲，原有四首仍在。 |
+| 中文重命名与同名提示 | 将一首改名为「验收曲目一 改名.mp3」，网页刷新后显示新名称。向同一目录再上传同名文件时，网页提示已存在，原文件大小保持一致。 |
+| 取消和确认删除 | 取消删除后，「验收待删.mp3」仍在网页列表。再次选择并确认，列表只移除这首，原有四首和另两首测试曲保留。 |
+| 返回机身扫描与播放 | 退出 Web 配置并进入机身「本地音乐」，共扫描到六首。中文改名后的曲目和另一首新上传曲目均能解码并向 ES8311 输出 PCM，分别覆盖 44.1 kHz 双声道和 32 kHz 单声道 MP3。 |
+| 六首 OGG 追加后复测 | 将用户提供的新六首 OGG 转为 44.1 kHz 双声道 MP3，通过网页一次选中六首上传。核对文件名、大小和 `Music` 目录。手机再次扫码确认十首都显示正常，机身重新扫描也核对到全部十首。 |
+
+临时验收曲已清理，microSD 上保留原有四首和追加的六首。烧录、串口和浏览器验收记录位于 `build/music-web-device-flash.log`、`build/music-web-device-acceptance.log`、`build/music-modes-device-live-web.log`、`build/music-web-user-upload-results.log` 和 `build/music-web-user-scan-results.log`。
