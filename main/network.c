@@ -7,12 +7,14 @@
 #include <time.h>
 
 #include "alarm_store.h"
+#include "esp_app_desc.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -45,6 +47,7 @@ static atomic_uint_least32_t pin;
 static atomic_uint_least32_t local_address;
 static atomic_uint_least32_t station_leases;
 static atomic_bool station_has_lease;
+static atomic_int battery_percent = -1;
 static uint32_t trial_lease;
 static unsigned attempts, last_pin;
 static char web_session[33];
@@ -452,6 +455,29 @@ static bool config_authorized(httpd_req_t *request)
     return service == UI_WEB && is_local_endpoint(request) && web_signed_in(request);
 }
 
+static unsigned wifi_signal_bars(int rssi)
+{
+    return rssi >= -58 ? 3 : rssi >= -72 ? 2 : 1;
+}
+
+static esp_err_t get_device_page(httpd_req_t *request)
+{
+    if (!config_authorized(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
+    char ipv4[NETWORK_IPV4_TEXT_SIZE];
+    WebDeviceStatus status = {
+        .version = esp_app_get_description()->version,
+        .ipv4 = network_station_ipv4(ipv4) ? ipv4 : NULL,
+        .battery = atomic_load(&battery_percent),
+        .uptime_seconds = esp_timer_get_time() / 1000000,
+    };
+    wifi_ap_record_t link;
+    if (status.ipv4 && esp_wifi_sta_get_ap_info(&link) == ESP_OK) {
+        status.rssi = link.rssi;
+        status.bars = wifi_signal_bars(link.rssi);
+    }
+    return web_ui_device(request, &status);
+}
+
 static esp_err_t get_radio_page(httpd_req_t *request)
 {
     if (!config_authorized(request)) return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, NULL);
@@ -658,7 +684,7 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     config.lru_purge_enable = true;
     if (screen == UI_WEB) {
         config.stack_size = 10240;
-        config.max_uri_handlers = 17;
+        config.max_uri_handlers = 18;
         config.max_open_sockets = 5;
     }
     service = screen;
@@ -671,6 +697,7 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     const httpd_uri_t radio_post = {.uri = "/radio", .method = HTTP_POST, .handler = post_radio_page};
     const httpd_uri_t time_get = {.uri = "/time", .method = HTTP_GET, .handler = get_time_page};
     const httpd_uri_t time_post = {.uri = "/time", .method = HTTP_POST, .handler = post_time_page};
+    const httpd_uri_t device_get = {.uri = "/device", .method = HTTP_GET, .handler = get_device_page};
     if (httpd_start(&server, &config) != ESP_OK ||
         httpd_register_uri_handler(server, &get) != ESP_OK ||
         httpd_register_uri_handler(server, &post) != ESP_OK ||
@@ -680,7 +707,8 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
                               httpd_register_uri_handler(server, &radio_get) != ESP_OK ||
                               httpd_register_uri_handler(server, &radio_post) != ESP_OK ||
                               httpd_register_uri_handler(server, &time_get) != ESP_OK ||
-                              httpd_register_uri_handler(server, &time_post) != ESP_OK))) {
+                              httpd_register_uri_handler(server, &time_post) != ESP_OK ||
+                              httpd_register_uri_handler(server, &device_get) != ESP_OK))) {
         stop_server();
         return false;
     }
@@ -740,6 +768,7 @@ bool network_station_ipv4(char address[NETWORK_IPV4_TEXT_SIZE])
 
 unsigned network_update(const Ui *ui, UiDisplayData *display)
 {
+    atomic_store(&battery_percent, display->battery);
     display->hotspot = display->hotspot_password = display->web_url = NULL;
     display->qr_modules = NULL;
     if (!configured) return 0;
@@ -793,5 +822,5 @@ unsigned network_update(const Ui *ui, UiDisplayData *display)
         display->qr_modules = qr_modules;
         display->qr_size = qr_size;
     }
-    return !connected ? 0 : link.rssi >= -58 ? 3 : link.rssi >= -72 ? 2 : 1;
+    return connected ? wifi_signal_bars(link.rssi) : 0;
 }

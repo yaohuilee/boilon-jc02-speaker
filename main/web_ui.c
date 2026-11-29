@@ -1,5 +1,6 @@
 #include "web_ui.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -52,8 +53,12 @@ esp_err_t web_ui_start(httpd_req_t *request, WebUiPage page, const char *title)
     if (chunk(request, page == WEB_UI_TIME
         ? "<a href=/time aria-current=page>"
         : "<a href=/time>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, "<span class='nav-icon icon-alarm' aria-hidden=true></span>对时</a>") != ESP_OK) return ESP_FAIL;
+    if (chunk(request, page == WEB_UI_DEVICE
+        ? "<a href=/device aria-current=page>"
+        : "<a href=/device>") != ESP_OK) return ESP_FAIL;
     return chunk(request,
-        "<span class='nav-icon icon-alarm' aria-hidden=true></span>对时</a></nav></aside>"
+        "<span class='nav-icon icon-device' aria-hidden=true></span>设备状态</a></nav></aside>"
         "<div class=workspace><header class=topbar><span>设备配置</span>"
         "<span class=connection><i aria-hidden=true></i>局域网连接</span></header>"
         "<main class=content id=main>");
@@ -475,6 +480,37 @@ esp_err_t web_ui_time(httpd_req_t *request)
              "<form action=/time method=post class=station-restore><input type=hidden name=rev value=%u>"
              "<button class=btn name=action value=swap>互换已保存的主备服务器</button></form>"
              "</section></main></div>", status.revision);
+    if (chunk(request, line) != ESP_OK) return ESP_FAIL;
+    return web_ui_end(request);
+}
+
+esp_err_t web_ui_device(httpd_req_t *request, const WebDeviceStatus *status)
+{
+    char raw_version[33], version[(sizeof(raw_version) - 1) * 6 + 1];
+    char signal[48] = "暂不可用", battery[16] = "暂不可用", days[48] = "";
+    snprintf(raw_version, sizeof(raw_version), "%.32s", status->version);
+    escape_name(version, raw_version);
+    if (status->bars) snprintf(signal, sizeof(signal), "%d dBm · %u/3 格", status->rssi, status->bars);
+    if (status->battery >= 0) snprintf(battery, sizeof(battery), "%d%%", status->battery);
+    const uint64_t uptime_days = status->uptime_seconds / 86400;
+    const unsigned hours = status->uptime_seconds / 3600 % 24;
+    const unsigned minutes = status->uptime_seconds / 60 % 60;
+    const unsigned seconds = status->uptime_seconds % 60;
+    if (uptime_days) snprintf(days, sizeof(days), "%" PRIu64 " 天 ", uptime_days);
+
+    if (web_ui_start(request, WEB_UI_DEVICE, "设备状态") != ESP_OK ||
+        chunk(request, "<div class=page-head><h1>设备状态</h1><a class='btn status-refresh' href=/device>刷新状态</a></div>") != ESP_OK) {
+        return ESP_FAIL;
+    }
+    char line[768];
+    snprintf(line, sizeof(line),
+             "<dl class=device-status><div class=panel><dt>固件版本</dt><dd>%s</dd></div>"
+             "<div class=panel><dt>Wi-Fi 信号</dt><dd>%s</dd></div>"
+             "<div class=panel><dt>本机 IP（IPv4）</dt><dd>%s</dd></div>"
+             "<div class=panel><dt>电量（估算）</dt><dd>%s</dd></div>"
+             "<div class=panel><dt>运行时间</dt><dd>%s%02u:%02u:%02u</dd></div></dl></main></div>",
+             *version ? version : "暂不可用", signal, status->ipv4 ? status->ipv4 : "暂不可用",
+             battery, days, hours, minutes, seconds);
     if (chunk(request, line) != ESP_OK) return ESP_FAIL;
     return web_ui_end(request);
 }
