@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "alarm_schedule.h"
+
 typedef enum {
     UI_OFF, UI_SPLASH, UI_HOME, UI_SETTINGS, UI_RADIO, UI_LOCAL, UI_AI, UI_GALLERY,
     UI_CLOCK, UI_STANDBY_CLOCK, UI_STANDBY_PHOTO, UI_WIFI, UI_WEB, UI_BRIGHTNESS,
@@ -68,6 +70,12 @@ typedef struct {
     char voice_code[UI_VOICE_CODE_SIZE];
     UiVoiceCaptions captions;
     uint64_t user_caption_at, assistant_caption_at;
+    AlarmList alarms;
+    PromptList prompts;
+    AlarmOccurrence next_alarm, next_prompt;
+    Alarm ringing_alarm, snoozed_alarm;
+    uint64_t alarm_until, snooze_until;
+    unsigned reminder_slot;
 } Ui;
 
 enum { UI_PHOTO_COUNT = 3, UI_CAROUSEL_MS = 420 };
@@ -92,6 +100,11 @@ const char *ui_title(UiScreen screen);
 unsigned ui_count(const Ui *ui);
 UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity);
 const char *ui_reminder_text(const Ui *ui);
+int ui_reminder_slot(const Ui *ui, UiScreen screen, unsigned index);
+void ui_alarm_update(Ui *ui, const AlarmList *list);
+void ui_prompt_update(Ui *ui, const PromptList *list);
+void ui_reminder_next(Ui *ui, AlarmOccurrence alarm, AlarmOccurrence prompt);
+void ui_alarm_ring(Ui *ui, const Alarm *alarm);
 unsigned ui_backlight(const Ui *ui);
 unsigned ui_volume(const Ui *ui);
 bool ui_quick_volume_available(const Ui *ui);

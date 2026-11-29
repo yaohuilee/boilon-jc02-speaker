@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "alarm_sound.h"
+#include "alarm_store.h"
 #include "audio.h"
 #include "board.h"
 #include "chime.h"
@@ -120,12 +122,14 @@ void app_main(void)
     ESP_LOGI(TAG, "LCD, backlight and key GPIO ready");
     esp_err_t nvs_status = nvs_flash_init();
     if (nvs_status != ESP_OK) ESP_LOGW(TAG, "Settings storage unavailable: %s", esp_err_to_name(nvs_status));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(alarm_store_init());
     esp_err_t net_status = network_init();
     if (net_status != ESP_OK) ESP_LOGW(TAG, "Network unavailable: %s", esp_err_to_name(net_status));
     board_audio_init();
     ESP_ERROR_CHECK_WITHOUT_ABORT(radio_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(voice_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(chime_init());
+    ESP_ERROR_CHECK_WITHOUT_ABORT(alarm_sound_init());
 
     uint16_t *frame = heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(frame ? ESP_OK : ESP_ERR_NO_MEM);
@@ -143,7 +147,16 @@ void app_main(void)
     unsigned rendered = 0, persisted = 0, previous_light = 0;
     uint64_t update_net_at = 0, battery_at = 0, next_frame_at = 0;
     time_t previous_clock = -1;
-    bool last_eyes_animated = false;
+    bool last_eyes_animated = false, voice_open = false;
+    AlarmClock alarm_clock = {0};
+    static AlarmList alarms;
+    static PromptList prompts;
+    unsigned alarm_revision = 0, prompt_revision = 0, prompt_generation = 0;
+    time_t reminder_minute = -1;
+    bool alarm_was_enabled = false, prompt_was_enabled = false;
+    AlarmOccurrence next_alarm = {0}, next_prompt = {0};
+    uint64_t previous_snooze = 0;
+    time_t snooze_at = 0;
     for (;;) {
         UiKey key;
         TickType_t wait_ticks = pdMS_TO_TICKS(25);
@@ -168,7 +181,6 @@ void app_main(void)
         if (key_event) ui_key(&ui, key, now);
         else ui_tick(&ui, now);
         voice_device_tools_update(&ui, display.battery);
-        atomic_store(&volume_hold_allowed, ui_quick_volume_available(&ui));
         if (volume_was_open != ui.volume_overlay || (ui.volume_overlay && previous_volume != ui_volume(&ui))) {
             const char *action = ui.volume_overlay ? (volume_was_open ? "preview" : "opened") : "confirmed";
             if (ui.screen == UI_AI) ESP_LOGI(TAG, "AI volume %s: %u%%", action, ui_volume(&ui));
@@ -182,6 +194,7 @@ void app_main(void)
             persisted = ui.prefs_revision;
         }
         if (ui.power != UI_NO_POWER_CHANGE) {
+            chime_prompt_settings(0);
             chime_update(0, UI_CHIME_OFF, 0, true, false, false);
             transition_power(ui.power);
         }
@@ -192,15 +205,64 @@ void app_main(void)
             if (had_access != (display.hotspot || display.web_url)) ++ui.draw_revision;
             update_net_at = now + 250;
         }
-        const bool play = ui.radio != RADIO_STOPPED && ui.radio != RADIO_OFFLINE;
         const time_t clock = time(NULL);
-        chime_update(clock, ui.prefs.chime, ui_volume(&ui), play || ui.voice_active,
+        const unsigned new_alarm_revision = alarm_store_read(&alarms, alarm_revision);
+        const unsigned new_prompt_revision = prompt_store_read(&prompts, prompt_revision);
+        const bool alarm_enabled = ui.prefs.alarms, prompt_enabled = ui.prefs.prompts;
+        const bool new_minute = reminder_minute != clock / 60;
+        if (alarm_revision != new_alarm_revision || new_minute || alarm_enabled != alarm_was_enabled) {
+            if (alarm_revision != new_alarm_revision) ui_alarm_update(&ui, &alarms);
+            next_alarm = alarm_enabled ? alarm_next(&alarms, clock) : (AlarmOccurrence){0};
+            alarm_revision = new_alarm_revision;
+            alarm_was_enabled = alarm_enabled;
+        }
+        if (prompt_revision != new_prompt_revision || prompt_enabled != prompt_was_enabled) {
+            if (prompt_revision != new_prompt_revision) ui_prompt_update(&ui, &prompts);
+            prompt_revision = new_prompt_revision;
+            prompt_was_enabled = prompt_enabled;
+            if (++prompt_generation == 0) ++prompt_generation;
+            chime_prompt_settings(prompt_enabled ? prompt_generation : 0);
+            next_prompt = prompt_enabled ? prompt_next(&prompts, clock) : (AlarmOccurrence){0};
+        } else if (new_minute && prompt_enabled) {
+            next_prompt = prompt_next(&prompts, clock);
+        }
+        reminder_minute = clock / 60;
+        const time_t boundary = alarm_clock_tick(&alarm_clock, clock);
+        const int alarm_slot = alarm_enabled && boundary ? alarm_at(&alarms, boundary) : -1;
+        const bool snooze_due = ui.snooze_until && now >= ui.snooze_until;
+        if (alarm_slot >= 0 && ui.screen != UI_OFF && ui.screen != UI_SPLASH) {
+            ui_alarm_ring(&ui, &alarms.slots[alarm_slot]);
+            ESP_LOGI(TAG, "Alarm started: slot=%d", alarm_slot);
+        } else if (snooze_due && !ui.alarm_until && alarm_enabled) {
+            ui_alarm_ring(&ui, &ui.snoozed_alarm);
+            ESP_LOGI(TAG, "Snoozed alarm started");
+        }
+        if (snooze_due) ui.snooze_until = 0;
+        if (previous_snooze != ui.snooze_until) {
+            previous_snooze = ui.snooze_until;
+            snooze_at = ui.snooze_until ? clock + (time_t)((ui.snooze_until - now + 999) / 1000) : 0;
+            if (snooze_at) ESP_LOGI(TAG, "Alarm snoozed for 5 minutes");
+        }
+        ui_reminder_next(&ui, snooze_at && (!next_alarm.at || snooze_at < next_alarm.at)
+                             ? (AlarmOccurrence){.at = snooze_at} : next_alarm, next_prompt);
+        const bool ringing = ui.alarm_until != 0;
+        atomic_store(&volume_hold_allowed, ui_quick_volume_available(&ui));
+        const bool play = ui.radio != RADIO_STOPPED && ui.radio != RADIO_OFFLINE;
+        chime_update(clock, ringing ? UI_CHIME_OFF : ui.prefs.chime, ui_volume(&ui), play || ui.voice_active || ringing,
                      ui.screen == UI_CHIME, ui.chime_preview);
+        if (boundary && prompt_enabled && ui.prefs.volume && ui.screen != UI_SPLASH && ui.screen != UI_OFF) {
+            chime_prompt_queue(boundary, &prompts, prompt_due(&prompts, boundary), prompt_generation);
+        }
         ui.chime_preview = false;
         radio_request(ui.radio_epoch, ui.radio_station, play, ui_volume(&ui));
         if (play) ui_radio_feedback(&ui, ui.radio_epoch, radio_feedback(ui.radio_epoch));
         voice_volume(ui_volume(&ui));
-        if ((previous_screen == UI_AI) != (ui.screen == UI_AI)) voice_page(ui.screen == UI_AI);
+        const bool voice_should_open = ui.screen == UI_AI && !ringing;
+        if (voice_open != voice_should_open) {
+            voice_page(voice_should_open);
+            voice_open = voice_should_open;
+        }
+        alarm_sound_update(ringing, ui.prefs.volume);
         if (ui.voice_action != UI_VOICE_NONE) {
             if (ui.screen == UI_AI) voice_command(ui.voice_session, ui.voice_action);
             ui.voice_action = UI_VOICE_NONE;
@@ -215,7 +277,7 @@ void app_main(void)
             }
         }
 #ifdef CONFIG_JC02_DEBUG_KEYS
-        debug_keys_poll(events, &ui);
+        debug_keys_poll(events, &ui, &display);
 #endif
         if (now >= battery_at) {
             int battery = board_battery();
@@ -228,7 +290,7 @@ void app_main(void)
         time_t clock_step = full_clock && ui.prefs.seconds ? clock : clock / 60;
         bool clock_changed = clock_step != previous_clock;
         const bool animated_eyes = ui_eyes_animated(&ui);
-        const bool refresh_eyes = animated_eyes || (last_eyes_animated && ui.screen == UI_AI && !ui.volume_overlay);
+        const bool refresh_eyes = animated_eyes || (last_eyes_animated && voice_should_open && !ui.volume_overlay);
         bool live_frame = refresh_eyes || ui.carousel_step ||
                           ((ui.screen == UI_GALLERY || ui.screen == UI_STANDBY_PHOTO) && ui.photo == 2) ||
                           ui.screen == UI_WEB;

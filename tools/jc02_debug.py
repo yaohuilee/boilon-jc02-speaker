@@ -29,6 +29,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("ping")
     commands.add_parser("status")
+    commands.add_parser("web")
     key = commands.add_parser("key")
     key.add_argument("name", choices=("confirm", "previous", "next", "confirm_hold"))
     args = parser.parse_args()

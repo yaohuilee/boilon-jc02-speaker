@@ -159,10 +159,9 @@ static const uint8_t *caption_glyph(const uint8_t *font, unsigned code)
     return font + index * FONT_HEIGHT * 2;
 }
 
-static const char *caption_line(uint16_t *frame, const uint8_t *font, const char *text, int y)
+static const char *font_line(uint16_t *frame, const uint8_t *font, const char *text,
+                             int x, int right, int y, uint16_t color)
 {
-    enum { CAPTION_X = 56, CAPTION_RIGHT = 224 };
-    int x = CAPTION_X;
     while (*text == ' ') ++text;
     while (*text) {
         const char *following = text;
@@ -170,13 +169,13 @@ static const char *caption_line(uint16_t *frame, const uint8_t *font, const char
         const uint8_t *cjk = caption_glyph(font, code);
         const Glyph *fallback = cjk ? NULL : find_glyph(code);
         const int width = cjk ? 15 : fallback->width;
-        if (x + width > CAPTION_RIGHT) break;
+        if (x + width > right) break;
         if (frame) {
             for (int row = 0; row < FONT_HEIGHT; ++row) {
                 const unsigned bits = cjk ? cjk[row * 2] | (unsigned)cjk[row * 2 + 1] << 8
                                           : glyph_rows[fallback->offset + row];
                 for (int col = 0; col < width; ++col) {
-                    if (bits & (1u << col)) pixel(frame, x + col, y + row, TEXT);
+                    if (bits & (1u << col)) pixel(frame, x + col, y + row, color);
                 }
             }
         }
@@ -185,6 +184,11 @@ static const char *caption_line(uint16_t *frame, const uint8_t *font, const char
     }
     while (*text == ' ') ++text;
     return text;
+}
+
+static const char *caption_line(uint16_t *frame, const uint8_t *font, const char *text, int y)
+{
+    return font_line(frame, font, text, 56, 224, y, TEXT);
 }
 
 static int caption(uint16_t *frame, const uint8_t *font, const char *speaker, const char *text,
@@ -494,13 +498,91 @@ static void options(uint16_t *frame, const Ui *ui)
         center(frame, "08:00-12:00 / 14:00-21:00", 120, 67, 1, MUTED);
         top = 93;
     }
-    if (ui->screen == UI_ALARMS || ui->screen == UI_PROMPTS) center(frame, "示例 · 设置服务待接入", 120, 54, 1, MUTED);
     unsigned count = ui_count(ui);
     const int height = smaller(41, (BOX_Y + BOX - top - 5 * ((int)count - 1)) / (int)count);
     for (unsigned i = 0; i < count; ++i) {
         char value[32];
         choice(frame, ui_choice(ui, i, value, sizeof(value)), BOX_X + 2, top + i * (height + 5),
                BOX - 4, height, ui->focus == i, false);
+    }
+}
+
+static void reminder_options(uint16_t *frame, const Ui *ui, const uint8_t *font)
+{
+    enum { PAGE_ROWS = 4 };
+    const unsigned count = ui_count(ui), start = ui->focus / PAGE_ROWS * PAGE_ROWS;
+    if (count == 2) {
+        font_line(frame, font, "在 Web 配置添加", 19, 221, 55, MUTED);
+    } else if (count > PAGE_ROWS) {
+        char page[28];
+        snprintf(page, sizeof(page), "%u / %u", start / PAGE_ROWS + 1, (count + PAGE_ROWS - 1) / PAGE_ROWS);
+        center(frame, page, 120, 52, 1, MUTED);
+    }
+    for (unsigned i = start; i < count && i < start + PAGE_ROWS; ++i) {
+        char value[32];
+        UiChoice entry = ui_choice(ui, i, value, sizeof(value));
+        const int y = 78 + (i - start) * 44;
+        const bool focused = i == ui->focus;
+        if (ui_reminder_slot(ui, ui->screen, i) < 0) {
+            choice(frame, entry, 14, y, 212, 39, focused, false);
+        } else {
+            const char *name = entry.label;
+            entry.label = "";
+            choice(frame, entry, 14, y, 212, 39, focused, false);
+            font_line(frame, font, name, 23, 212 - measure(entry.value, 1), y + 10, focused ? INK : TEXT);
+        }
+    }
+}
+
+static void alarm_info(uint16_t *frame, const Alarm *alarm, const uint8_t *font, bool ringing)
+{
+    char time_text[8];
+    snprintf(time_text, sizeof(time_text), "%02u:%02u", (unsigned)alarm->hour, (unsigned)alarm->minute);
+    if (ringing) {
+        icon(frame, ICON_CLOCK, 120, 76, 42, GOLD);
+        center(frame, "闹钟", 120, 104, 1, CREAM);
+    }
+    center(frame, time_text, 120, ringing ? 131 : 83, 2, GOLD);
+    const int y = ringing ? 189 : 136;
+    const char *rest = font_line(frame, font, alarm->name, 22, 220, y, TEXT);
+    font_line(frame, font, rest, 22, 220, y + 21, TEXT);
+    if (!ringing) {
+        static const char *const days[] = {"一", "二", "三", "四", "五", "六", "日"};
+        if (alarm->date) {
+            char date[11];
+            alarm_date_format(alarm->date, date);
+            center(frame, date, 120, 187, 1, GOLD);
+        } else if (alarm->days == ALARM_DAILY) center(frame, "每天", 120, 187, 1, GOLD);
+        else {
+            for (unsigned i = 0; i < 7; ++i) {
+                center(frame, days[i], 43 + i * 26, 187, 1, alarm->days & (1u << i) ? GOLD : MUTED);
+            }
+        }
+        center(frame, alarm->enabled ? "开启" : "关闭", 120, 217, 1, TEXT);
+        center(frame, "上键返回", 120, 242, 1, MUTED);
+    } else {
+        font_line(frame, font, "上键停止", 75, 220, 235, MUTED);
+        font_line(frame, font, "下键 5 分钟后再响", 47, 220, 256, MUTED);
+    }
+}
+
+static void prompt_info(uint16_t *frame, const Prompt *prompt, const uint8_t *font)
+{
+    char times[32];
+    if (prompt->interval) {
+        snprintf(times, sizeof(times), "%02u:%02u-%02u:%02u / %u min",
+                 (unsigned)prompt->start / 60, (unsigned)prompt->start % 60,
+                 (unsigned)prompt->end / 60, (unsigned)prompt->end % 60, (unsigned)prompt->interval);
+    } else snprintf(times, sizeof(times), "%02u:%02u", (unsigned)prompt->start / 60, (unsigned)prompt->start % 60);
+    center(frame, times, 120, 53, 1, GOLD);
+    static const char *const days[] = {"一", "二", "三", "四", "五", "六", "日"};
+    for (unsigned i = 0; i < 7; ++i) {
+        center(frame, days[i], 43 + i * 26, 76, 1, prompt->days & (1u << i) ? GOLD : MUTED);
+    }
+    center(frame, prompt->enabled ? "开启" : "关闭", 120, 99, 1, TEXT);
+    const char *text = prompt->text;
+    for (int y = 126; *text && y <= 240; y += 19) {
+        text = font_line(frame, font, text, 14, 226, y, TEXT);
     }
 }
 
@@ -590,7 +672,23 @@ static void digital_clock(uint16_t *frame, const Ui *ui, const struct tm *clock)
     clock_digit(frame, time_text[4], 180, 87);
 }
 
-static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock)
+static void next_reminder(uint16_t *frame, const char *label, time_t utc, time_t local, int y)
+{
+    const time_t occurrence = utc + 8 * 3600;
+    const unsigned seconds = (unsigned)(occurrence % 86400);
+    char text[40];
+    if (occurrence / 86400 == local / 86400) {
+        snprintf(text, sizeof(text), "%s %02u:%02u", label, seconds / 3600, seconds / 60 % 60);
+    } else {
+        char date[11];
+        alarm_date_format((uint16_t)(occurrence / 86400), date);
+        snprintf(text, sizeof(text), "%s %s %02u:%02u", label, date[0] ? date + 5 : "",
+                 seconds / 3600, seconds / 60 % 60);
+    }
+    center(frame, text, 120, y, 1, GOLD);
+}
+
+static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock, time_t local)
 {
     static const char *const weekdays[] = {"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"};
     char date_text[48] = "等待网络授时";
@@ -622,9 +720,11 @@ static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock)
         digital_clock(frame, ui, clock);
     }
     center(frame, date_text, 120, date_y, 1, MUTED);
-    if (clock && ui->prefs.alarms) center(frame, clock->tm_hour * 60 + clock->tm_min >= 450 ? "闹钟 明天 07:30" : "闹钟 07:30", 120, date_y + 18, 1, GOLD);
-    if (clock && ui->prefs.prompts) center(frame, clock->tm_hour >= 15 ? "提示 明天 15:00" : "提示 15:00", 120,
-                                         date_y + (ui->prefs.alarms ? 36 : 18), 1, GOLD);
+    bool has_alarm = clock && ui->next_alarm.at;
+    if (has_alarm) next_reminder(frame, "闹钟", ui->next_alarm.at, local, date_y + 18);
+    if (clock && ui->next_prompt.at) {
+        next_reminder(frame, "提示", ui->next_prompt.at, local, date_y + (has_alarm ? 36 : 18));
+    }
 }
 
 static void photo(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
@@ -804,10 +904,11 @@ static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
         break;
     }
     case UI_GALLERY: photo(frame, ui, data); break;
+    case UI_ALARMS: case UI_PROMPTS: reminder_options(frame, ui, data->caption_font); break;
     case UI_REMINDER:
-        center(frame, ui->reminder_source == UI_ALARMS ? "每天 07:30" : "每天 15:00", 120, 84, 1, GOLD);
-        center(frame, ui_reminder_text(ui), 120, 126, 1, TEXT);
-        center(frame, "示例 · 上键返回", 120, 231, 1, MUTED);
+        if (ui->reminder_source == UI_ALARMS) {
+            alarm_info(frame, &ui->alarms.slots[ui->reminder_slot], data->caption_font, false);
+        } else prompt_info(frame, &ui->prompts.slots[ui->reminder_slot], data->caption_font);
         break;
     case UI_RESTART: case UI_SHUTDOWN:
         center(frame, ui->screen == UI_SHUTDOWN ? "确认关机？" : "确认重启？", 120, 121, 1, CORAL);
@@ -832,6 +933,11 @@ void ui_render(uint16_t *frame, const Ui *ui, time_t utc, const UiDisplayData *d
 #endif
     }
     bool clock_screen = ui->screen == UI_CLOCK || ui->screen == UI_STANDBY_CLOCK;
+    if (ui->alarm_until) {
+        rectangle(frame, 0, 0, LCD_WIDTH, LCD_HEIGHT, EDGE);
+        alarm_info(frame, &ui->ringing_alarm, data->caption_font, true);
+        return;
+    }
     if (ui->screen == UI_AI) {
         rectangle(frame, 0, 0, LCD_WIDTH, LCD_HEIGHT, AI_BACKGROUND);
     } else {
@@ -844,7 +950,7 @@ void ui_render(uint16_t *frame, const Ui *ui, time_t utc, const UiDisplayData *d
     if (ui->screen == UI_SPLASH) {
         center(frame, "boilon", 120, 107, 3, CREAM);
         center(frame, "JC-02", 120, 169, 1, MUTED);
-    } else if (clock_screen) clock_view(frame, ui, clock);
+    } else if (clock_screen) clock_view(frame, ui, clock, utc);
     else if (ui->screen == UI_STANDBY_PHOTO) photo(frame, ui, data);
     else {
         draw_frame(frame, ui, clock, data->battery);

@@ -40,8 +40,6 @@ static const UiChoice settings[] = {
     {"关机", NULL, ICON_POWER, UI_SHUTDOWN}, {"返回", NULL, ICON_BACK, UI_HOME},
 };
 static const UiChoice back = {"返回", NULL, ICON_BACK, UI_SETTINGS};
-static const char *const demo_alarm = "起床闹钟";
-static const char *const demo_prompt = "喝杯水，休息一会儿。";
 
 UiPrefs ui_defaults(void)
 {
@@ -110,7 +108,17 @@ unsigned ui_count(const Ui *ui)
     case UI_HOME: return ARRAY_COUNT(home);
     case UI_SETTINGS: return ARRAY_COUNT(settings);
     case UI_RADIO: return UI_STATION_COUNT + 1;
-    case UI_STANDBY_SETTINGS: case UI_CHIME: case UI_ALARMS: case UI_PROMPTS: return 3;
+    case UI_STANDBY_SETTINGS: case UI_CHIME: return 3;
+    case UI_ALARMS: {
+        unsigned count = 2;
+        for (unsigned slot = 0; slot < ALARM_LIMIT; ++slot) count += alarm_exists(&ui->alarms.slots[slot]);
+        return count;
+    }
+    case UI_PROMPTS: {
+        unsigned count = 2;
+        for (unsigned slot = 0; slot < PROMPT_LIMIT; ++slot) count += ui->prompts.slots[slot].days != 0;
+        return count;
+    }
     case UI_CLOCK_SETTINGS: case UI_ALBUM_SETTINGS: case UI_LAYOUT: return 4;
     case UI_RESTART: case UI_SHUTDOWN: return 2;
     default: return 1;
@@ -161,12 +169,28 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
         if (index == 0) return (UiChoice){.label = "报时方式", .value = chime_labels[p->chime]};
         if (index == 1) return (UiChoice){.label = "试听报时", .value = p->chime ? NULL : "关闭"};
         break;
-    case UI_ALARMS: case UI_PROMPTS:
-        if (index == 0) return (UiChoice){.label = "总开关", .value = enabled(ui->screen == UI_ALARMS ? p->alarms : p->prompts)};
-        if (index == 1) return ui->screen == UI_ALARMS
-            ? (UiChoice){.label = demo_alarm, .value = "每天 07:30"}
-            : (UiChoice){.label = "喝水提示", .value = "每天 15:00"};
+    case UI_ALARMS: {
+        if (index == 0) return (UiChoice){.label = "总开关", .value = enabled(p->alarms)};
+        const int slot = ui_reminder_slot(ui, UI_ALARMS, index);
+        if (slot >= 0) {
+            const Alarm *alarm = &ui->alarms.slots[slot];
+            snprintf(buffer, capacity, "%02u:%02u %s", (unsigned)alarm->hour, (unsigned)alarm->minute,
+                     enabled(alarm->enabled));
+            return (UiChoice){.label = alarm->name, .value = buffer};
+        }
         break;
+    }
+    case UI_PROMPTS: {
+        if (index == 0) return (UiChoice){.label = "总开关", .value = enabled(p->prompts)};
+        const int slot = ui_reminder_slot(ui, UI_PROMPTS, index);
+        if (slot >= 0) {
+            const Prompt *prompt = &ui->prompts.slots[slot];
+            snprintf(buffer, capacity, "%02u:%02u %s", (unsigned)prompt->start / 60,
+                     (unsigned)prompt->start % 60, enabled(prompt->enabled));
+            return (UiChoice){.label = prompt->text, .value = buffer};
+        }
+        break;
+    }
     case UI_LAYOUT:
         if (index < ARRAY_COUNT(layout_labels)) return (UiChoice){.label = layout_labels[index], .value = p->layout == index ? "当前" : NULL};
         break;
@@ -179,12 +203,79 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
 
 const char *ui_reminder_text(const Ui *ui)
 {
-    return ui->reminder_source == UI_ALARMS ? demo_alarm : demo_prompt;
+    return ui->reminder_source == UI_ALARMS ? ui->alarms.slots[ui->reminder_slot].name
+                                            : ui->prompts.slots[ui->reminder_slot].text;
+}
+
+int ui_reminder_slot(const Ui *ui, UiScreen screen, unsigned index)
+{
+    if (index == 0) return -1;
+    const unsigned limit = screen == UI_ALARMS ? ALARM_LIMIT : PROMPT_LIMIT;
+    for (unsigned slot = 0; slot < limit; ++slot) {
+        const bool used = screen == UI_ALARMS ? alarm_exists(&ui->alarms.slots[slot]) : ui->prompts.slots[slot].days != 0;
+        if (used && --index == 0) return (int)slot;
+    }
+    return -1;
+}
+
+void ui_alarm_update(Ui *ui, const AlarmList *list)
+{
+    ui->alarms = *list;
+    if (ui->screen == UI_ALARMS && ui->focus >= ui_count(ui)) ui->focus = ui_count(ui) - 1;
+    if (ui->screen == UI_REMINDER && ui->reminder_source == UI_ALARMS && !alarm_exists(&list->slots[ui->reminder_slot])) {
+        show(ui, UI_ALARMS, 0);
+    }
+    ++ui->draw_revision;
+}
+
+void ui_prompt_update(Ui *ui, const PromptList *list)
+{
+    ui->prompts = *list;
+    if (ui->screen == UI_PROMPTS && ui->focus >= ui_count(ui)) ui->focus = ui_count(ui) - 1;
+    if (ui->screen == UI_REMINDER && ui->reminder_source == UI_PROMPTS && !list->slots[ui->reminder_slot].days) {
+        show(ui, UI_PROMPTS, 0);
+    }
+    ++ui->draw_revision;
+}
+
+void ui_reminder_next(Ui *ui, AlarmOccurrence alarm, AlarmOccurrence prompt)
+{
+    if (ui->next_alarm.at == alarm.at && ui->next_alarm.slot == alarm.slot &&
+        ui->next_prompt.at == prompt.at && ui->next_prompt.slot == prompt.slot) return;
+    ui->next_alarm = alarm;
+    ui->next_prompt = prompt;
+    ++ui->draw_revision;
+}
+
+void ui_alarm_ring(Ui *ui, const Alarm *alarm)
+{
+    if (ui->radio != RADIO_STOPPED) {
+        ui->radio = RADIO_STOPPED;
+        ++ui->radio_epoch;
+    }
+    ui->voice_active = false;
+    ui->voice_action = UI_VOICE_NONE;
+    set_dialogue(ui, AI_IDLE);
+    ui->voice_code[0] = 0;
+    ui->captions.user[0] = ui->captions.assistant[0] = 0;
+    ui->volume_overlay = false;
+    ui->chime_preview = false;
+    ui->ringing_alarm = *alarm;
+    ui->alarm_until = ui->now + 60000;
+    ++ui->draw_revision;
+}
+
+static void stop_alarm(Ui *ui)
+{
+    ui->alarm_until = 0;
+    ui->idle_since = ui->now;
+    ++ui->draw_revision;
 }
 
 unsigned ui_backlight(const Ui *ui)
 {
     if (ui->screen == UI_OFF) return 0;
+    if (ui->alarm_until) return ui->prefs.brightness;
     if (ui->screen == UI_BRIGHTNESS || ui->screen == UI_ALBUM_BRIGHTNESS) return ui->level;
     if (ui->screen == UI_STANDBY_CLOCK) return ui->prefs.brightness * 3 / 4;
     if (ui->screen == UI_STANDBY_PHOTO) return ui->prefs.album_brightness;
@@ -198,14 +289,14 @@ unsigned ui_volume(const Ui *ui)
 
 bool ui_quick_volume_available(const Ui *ui)
 {
-    return ui->screen == UI_RADIO || ui->screen == UI_AI ||
+    return !ui->alarm_until && (ui->screen == UI_RADIO || ui->screen == UI_AI ||
            ((ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) &&
-            ui->return_screen == UI_RADIO && ui->radio != RADIO_STOPPED);
+            ui->return_screen == UI_RADIO && ui->radio != RADIO_STOPPED));
 }
 
 bool ui_eyes_animated(const Ui *ui)
 {
-    if (ui->screen != UI_AI || ui->volume_overlay) return false;
+    if (ui->screen != UI_AI || ui->volume_overlay || ui->alarm_until) return false;
     switch (ui->dialogue) {
     case AI_IDLE: return ui->eye_idle_at != 0 && ui->now >= ui->eye_idle_at;
     case AI_CONNECTING: return ui->now - ui->dialogue_at <= UI_EYE_WAKE_MS;
@@ -387,13 +478,16 @@ static void change_settings(Ui *ui)
         p->chime = (p->chime + 1) % ARRAY_COUNT(chime_labels);
         break;
     case UI_ALARMS: case UI_PROMPTS:
-        if (ui->focus == 1) {
+        if (ui->focus) {
             ui->reminder_source = ui->screen;
-            show(ui, UI_REMINDER, 0);
+            ui->reminder_slot = (unsigned)ui_reminder_slot(ui, ui->screen, ui->focus);
+            show(ui, UI_REMINDER, ui->focus);
             return;
         }
-        if (ui->screen == UI_ALARMS) p->alarms ^= 1;
-        else p->prompts ^= 1;
+        if (ui->screen == UI_ALARMS) {
+            p->alarms ^= 1;
+            if (!p->alarms) ui->snooze_until = 0;
+        } else p->prompts ^= 1;
         break;
     case UI_LAYOUT:
         p->layout = (uint8_t)ui->focus;
@@ -407,8 +501,17 @@ static void change_settings(Ui *ui)
 
 void ui_key(Ui *ui, UiKey key, uint64_t now)
 {
+    const bool was_ringing = ui->alarm_until != 0;
     ui_tick(ui, now);
     ui->idle_since = now;
+    if (was_ringing) {
+        if (ui->alarm_until && key == UI_NEXT) {
+            ui->snoozed_alarm = ui->ringing_alarm;
+            ui->snooze_until = now + 5 * 60 * 1000;
+            stop_alarm(ui);
+        } else if (ui->alarm_until && (key == UI_CONFIRM || key == UI_CONFIRM_HOLD)) stop_alarm(ui);
+        return;
+    }
     if (ui->power != UI_NO_POWER_CHANGE || ui->screen == UI_SPLASH) return;
     if (key == UI_CONFIRM_HOLD) {
         if (ui_quick_volume_available(ui)) {
@@ -502,7 +605,14 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
         }
         return;
     case UI_REMINDER:
-        if (key == UI_CONFIRM) show(ui, ui->reminder_source, 1);
+        if (key == UI_CONFIRM) {
+            unsigned index = 1;
+            const unsigned limit = ui->reminder_source == UI_ALARMS ? ALARM_LIMIT : PROMPT_LIMIT;
+            for (; index <= limit; ++index) {
+                if (ui_reminder_slot(ui, ui->reminder_source, index) == (int)ui->reminder_slot) break;
+            }
+            show(ui, ui->reminder_source, index <= limit ? index : 0);
+        }
         return;
     case UI_OFF: return;
     default: break;
@@ -543,6 +653,10 @@ void ui_tick(Ui *ui, uint64_t now)
     }
     const uint64_t previous = ui->now;
     ui->now = now;
+    if (ui->alarm_until) {
+        if (now >= ui->alarm_until) stop_alarm(ui);
+        return;
+    }
     if (ui->screen == UI_AI && ui->dialogue == AI_IDLE && ui->eye_idle_at &&
         now >= ui->eye_idle_at && now - ui->eye_idle_at >= UI_EYE_IDLE_MS) {
         schedule_idle_eyes(ui);

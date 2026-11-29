@@ -1,5 +1,6 @@
 #include "debug_keys.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -21,7 +22,7 @@ static void respond(const char *message)
     fflush(stdout);
 }
 
-static void handle_command(const char *line, QueueHandle_t events, const Ui *ui)
+static void handle_command(const char *line, QueueHandle_t events, const Ui *ui, const UiDisplayData *display)
 {
     static const struct { const char *name; UiKey key; } keys[] = {
         {"confirm", UI_CONFIRM}, {"previous", UI_PREVIOUS},
@@ -31,12 +32,23 @@ static void handle_command(const char *line, QueueHandle_t events, const Ui *ui)
     if (strcmp(line, "JC02 PING") == 0) {
         respond("OK PONG");
     } else if (strcmp(line, "JC02 STATUS") == 0) {
-        char status[144];
+        char status[256];
         snprintf(status, sizeof(status),
-                 "OK STATUS screen=%u focus=%u dialogue=%u radio=%u signal=%u volume=%u overlay=%u",
+                 "OK STATUS screen=%u focus=%u dialogue=%u radio=%u signal=%u volume=%u overlay=%u "
+                 "alarms=%u prompts=%u ringing=%u snoozed=%u next_alarm=%" PRId64 " next_prompt=%" PRId64,
                  (unsigned)ui->screen, ui->focus, (unsigned)ui->dialogue, (unsigned)ui->radio,
-                 (unsigned)ui->signal, ui_volume(ui), (unsigned)ui->volume_overlay);
+                 (unsigned)ui->signal, ui_volume(ui), (unsigned)ui->volume_overlay,
+                 (unsigned)ui->prefs.alarms, (unsigned)ui->prefs.prompts,
+                 (unsigned)(ui->alarm_until != 0), (unsigned)(ui->snooze_until != 0),
+                 (int64_t)ui->next_alarm.at, (int64_t)ui->next_prompt.at);
         respond(status);
+    } else if (strcmp(line, "JC02 WEB") == 0) {
+        if (ui->screen != UI_WEB || !display->web_url || !ui->web_code) respond("ERR WEB CLOSED");
+        else {
+            char status[72];
+            snprintf(status, sizeof(status), "OK WEB %s %06u", display->web_url, ui->web_code);
+            respond(status);
+        }
     } else if (strncmp(line, "JC02 KEY ", sizeof("JC02 KEY ") - 1) == 0) {
         const char *name = line + sizeof("JC02 KEY ") - 1;
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
@@ -51,7 +63,7 @@ static void handle_command(const char *line, QueueHandle_t events, const Ui *ui)
     }
 }
 
-void debug_keys_poll(QueueHandle_t events, const Ui *ui)
+void debug_keys_poll(QueueHandle_t events, const Ui *ui, const UiDisplayData *display)
 {
     static char line[48];
     static size_t length;
@@ -65,7 +77,7 @@ void debug_keys_poll(QueueHandle_t events, const Ui *ui)
         if (byte == '\r' || byte == '\n') {
             if (!discard) {
                 line[length] = '\0';
-                handle_command(line, events, ui);
+                handle_command(line, events, ui, display);
             }
             length = 0;
             discard = false;

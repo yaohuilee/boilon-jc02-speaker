@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS "app_main.c" "ui.c" "render.c" "network.c" "radio.c" "chime.c" "chime_schedule.c" "local_tts.c"
+         "alarm_schedule.c" "alarm_store.c" "alarm_sound.c"
          "vendor/qrcodegen.c"
          "board/board.c" "board/audio.c" "board/esp_lcd_panel_gc9301.c"
          "voice/binding.cc" "voice/audio_service.cc" "voice/voice.cc" "voice/device_tools.cc"

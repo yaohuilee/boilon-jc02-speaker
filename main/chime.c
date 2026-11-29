@@ -27,10 +27,12 @@ typedef struct {
     TickType_t queued;
     UiChime mode;
     unsigned hour;
+    unsigned prompt_generation, prompt_slot;
+    char text[PROMPT_TEXT_BYTES];
 } ChimeRequest;
 
 typedef struct {
-    ChimeRequest request;
+    const ChimeRequest *request;
     int previous;
 } ChimeSpeech;
 
@@ -39,6 +41,7 @@ extern const uint8_t chime_audio_end[] asm("_binary_chime_audio_bin_end");
 static const char *const TAG = "jc02-chime";
 static QueueHandle_t requests;
 static atomic_uint playback;
+static atomic_uint prompt_generation;
 static atomic_bool preview_playing;
 
 static uint32_t clip_offset(unsigned index)
@@ -84,13 +87,14 @@ static int decode_adpcm(unsigned nibble, int *value, int *index)
     return *value;
 }
 
-static bool selected(ChimeRequest request, unsigned status)
+static bool selected(const ChimeRequest *request, unsigned status)
 {
-    return ((status & MODE_MASK) >> MODE_SHIFT) == request.mode && (status & VOLUME_MASK) &&
-           (request.boundary || (status & PREVIEW_PAGE));
+    if (!(status & VOLUME_MASK)) return false;
+    if (request->prompt_generation) return request->prompt_generation == atomic_load(&prompt_generation);
+    return ((status & MODE_MASK) >> MODE_SHIFT) == request->mode && (request->boundary || (status & PREVIEW_PAGE));
 }
 
-static unsigned available_volume(ChimeRequest request)
+static unsigned available_volume(const ChimeRequest *request)
 {
     const unsigned status = atomic_load(&playback);
     return selected(request, status) && !(status & FOREGROUND_AUDIO) ? status & VOLUME_MASK : 0;
@@ -126,22 +130,27 @@ static esp_err_t play_speech_pcm(void *context, const int16_t *mono, size_t samp
     return ESP_OK;
 }
 
-static esp_err_t speak_hour(ChimeRequest request)
+static esp_err_t speak(const ChimeRequest *request, const char *text)
+{
+    if (!available_volume(request)) return ESP_ERR_INVALID_STATE;
+    ChimeSpeech speech = {.request = request};
+    return local_tts_speak(text, play_speech_pcm, &speech);
+}
+
+static esp_err_t speak_hour(const ChimeRequest *request)
 {
     static const char *const hours[] = {
         "零", "一", "两", "三", "四", "五", "六", "七", "八", "九", "十", "十一",
         "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九",
         "二十", "二十一", "二十二", "二十三",
     };
-    if (request.hour >= sizeof(hours) / sizeof(hours[0])) return ESP_ERR_INVALID_ARG;
-    if (!available_volume(request)) return ESP_ERR_INVALID_STATE;
+    if (request->hour >= sizeof(hours) / sizeof(hours[0])) return ESP_ERR_INVALID_ARG;
     char text[40];
-    snprintf(text, sizeof(text), "现在是%s点整。", hours[request.hour]);
-    ChimeSpeech speech = {.request = request};
-    return local_tts_speak(text, play_speech_pcm, &speech);
+    snprintf(text, sizeof(text), "现在是%s点整。", hours[request->hour]);
+    return speak(request, text);
 }
 
-static esp_err_t play_clip(ChimeRequest request, unsigned clip)
+static esp_err_t play_clip(const ChimeRequest *request, unsigned clip)
 {
     const uint8_t *encoded = chime_audio + clip_offset(clip);
     const uint8_t *end = chime_audio + clip_offset(clip + 1);
@@ -165,25 +174,26 @@ static esp_err_t play_clip(ChimeRequest request, unsigned clip)
     return ESP_OK;
 }
 
-static esp_err_t play_chime(ChimeRequest request)
+static esp_err_t play_chime(const ChimeRequest *request)
 {
-    if (request.mode == UI_CHIME_VOICE) return speak_hour(request);
+    if (request->prompt_generation) return speak(request, request->text);
+    if (request->mode == UI_CHIME_VOICE) return speak_hour(request);
     esp_err_t result = play_clip(request, CLIP_MELODY);
-    const unsigned strikes = request.hour % 12 ? request.hour % 12 : 12;
+    const unsigned strikes = request->hour % 12 ? request->hour % 12 : 12;
     for (unsigned i = 0; i < strikes && result == ESP_OK; ++i) result = play_clip(request, CLIP_STRIKE);
     return result;
 }
 
-static esp_err_t claim_audio(ChimeRequest request)
+static esp_err_t claim_audio(const ChimeRequest *request)
 {
-    const TickType_t patience = pdMS_TO_TICKS(request.boundary ? CHIME_GRACE_SECONDS * 1000 : 1000);
+    const TickType_t patience = pdMS_TO_TICKS(request->boundary ? CHIME_GRACE_SECONDS * 1000 : 1000);
     for (;;) {
         const unsigned status = atomic_load(&playback);
         if (!selected(request, status)) return ESP_ERR_INVALID_STATE;
-        if (xTaskGetTickCount() - request.queued >= patience) return ESP_ERR_TIMEOUT;
-        if (request.boundary) {
+        if (xTaskGetTickCount() - request->queued >= patience) return ESP_ERR_TIMEOUT;
+        if (request->boundary) {
             const time_t utc = time(NULL);
-            if (utc < request.boundary || utc - request.boundary >= CHIME_GRACE_SECONDS) return ESP_ERR_TIMEOUT;
+            if (utc < request->boundary || utc - request->boundary >= CHIME_GRACE_SECONDS) return ESP_ERR_TIMEOUT;
         }
         if (!(status & FOREGROUND_AUDIO)) {
             const esp_err_t result = board_audio_start(BOARD_AUDIO_CHIME, status & VOLUME_MASK);
@@ -198,21 +208,23 @@ static void chime_worker(void *context)
     for (;;) {
         ChimeRequest request;
         if (xQueueReceive(requests, &request, portMAX_DELAY) != pdTRUE) continue;
-        esp_err_t result = claim_audio(request);
+        const bool prompt = request.prompt_generation != 0;
+        esp_err_t result = claim_audio(&request);
         if (result == ESP_OK) {
             atomic_store(&preview_playing, !request.boundary);
-            ESP_LOGI(TAG, "%s: %s at %02u:00", request.boundary ? "hourly" : "preview",
-                     request.mode == UI_CHIME_VOICE ? "voice" : "Jianghan bell", request.hour);
-            result = play_chime(request);
+            if (prompt) ESP_LOGI(TAG, "Voice reminder started: slot=%u", request.prompt_slot);
+            else ESP_LOGI(TAG, "%s: %s at %02u:00", request.boundary ? "hourly" : "preview",
+                          request.mode == UI_CHIME_VOICE ? "voice" : "Jianghan bell", request.hour);
+            result = play_chime(&request);
             // Let the queued PCM finish without holding up radio or voice startup.
-            if (result == ESP_OK && available_volume(request)) vTaskDelay(pdMS_TO_TICKS(35));
+            if (result == ESP_OK && available_volume(&request)) vTaskDelay(pdMS_TO_TICKS(35));
             board_audio_stop(BOARD_AUDIO_CHIME);
             atomic_store(&preview_playing, false);
-            if (result == ESP_OK) ESP_LOGI(TAG, "Chime playback completed");
+            if (result == ESP_OK) ESP_LOGI(TAG, "%s playback completed", prompt ? "Voice reminder" : "Chime");
         }
-        if (result == ESP_ERR_TIMEOUT) ESP_LOGI(TAG, "Chime expired while audio was busy");
+        if (result == ESP_ERR_TIMEOUT) ESP_LOGI(TAG, "%s expired while audio was busy", prompt ? "Voice reminder" : "Chime");
         else if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "Chime failed: %s", esp_err_to_name(result));
+            ESP_LOGW(TAG, "%s failed: %s", prompt ? "Voice reminder" : "Chime", esp_err_to_name(result));
         }
     }
 }
@@ -220,7 +232,7 @@ static void chime_worker(void *context)
 esp_err_t chime_init(void)
 {
     if (!asset_valid()) return ESP_ERR_INVALID_SIZE;
-    requests = xQueueCreate(1, sizeof(ChimeRequest));
+    requests = xQueueCreate(PROMPT_LIMIT + 2, sizeof(ChimeRequest));
     if (!requests) return ESP_ERR_NO_MEM;
     if (xTaskCreate(chime_worker, "chime", 8192, NULL, 4, NULL) == pdPASS) return ESP_OK;
     vQueueDelete(requests);
@@ -231,6 +243,23 @@ esp_err_t chime_init(void)
 bool chime_preview_playing(void)
 {
     return atomic_load(&preview_playing);
+}
+
+void chime_prompt_settings(unsigned generation)
+{
+    atomic_store(&prompt_generation, generation);
+}
+
+void chime_prompt_queue(time_t boundary, const PromptList *list, unsigned due, unsigned generation)
+{
+    if (!requests || !due || !generation) return;
+    ChimeRequest request = {.boundary = boundary, .queued = xTaskGetTickCount(), .prompt_generation = generation};
+    for (unsigned slot = 0; slot < PROMPT_LIMIT; ++slot) {
+        if (!(due & (1u << slot))) continue;
+        request.prompt_slot = slot;
+        memcpy(request.text, list->slots[slot].text, sizeof(request.text));
+        if (xQueueSend(requests, &request, 0) != pdTRUE) ESP_LOGW(TAG, "Voice reminder queue full: slot=%u", slot);
+    }
 }
 
 void chime_update(time_t utc, UiChime mode, unsigned volume, bool foreground_audio,
@@ -251,5 +280,5 @@ void chime_update(time_t utc, UiChime mode, unsigned volume, bool foreground_aud
         .mode = mode,
         .hour = hour < 0 ? 8 : (unsigned)hour,
     };
-    xQueueOverwrite(requests, &request);
+    if (xQueueSend(requests, &request, 0) != pdTRUE) ESP_LOGW(TAG, "Chime queue full");
 }

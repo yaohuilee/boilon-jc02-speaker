@@ -174,7 +174,7 @@ static esp_err_t open_device(BoardAudioClient client, unsigned volume)
 
 esp_err_t board_audio_start(BoardAudioClient client, unsigned volume)
 {
-    if ((client != BOARD_AUDIO_RADIO && client != BOARD_AUDIO_VOICE && client != BOARD_AUDIO_CHIME) ||
+    if ((client < BOARD_AUDIO_RADIO || client > BOARD_AUDIO_ALARM) ||
         volume > 100) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -184,8 +184,7 @@ esp_err_t board_audio_start(BoardAudioClient client, unsigned volume)
         return ESP_ERR_TIMEOUT;
     }
     xSemaphoreTake(rx_lock, portMAX_DELAY);
-    // Radio and chime share the same 48 kHz stereo DAC profile.
-    const BoardAudioClient profile = client == BOARD_AUDIO_CHIME ? BOARD_AUDIO_RADIO : client;
+    const BoardAudioClient profile = client == BOARD_AUDIO_VOICE ? BOARD_AUDIO_VOICE : BOARD_AUDIO_RADIO;
     esp_err_t result = open_device(profile, volume);
     if (result == ESP_OK) {
         owner = client;

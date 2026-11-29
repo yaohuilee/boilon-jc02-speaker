@@ -219,17 +219,38 @@ static void album_and_clock(void)
 static void reminders_and_access(void)
 {
     open("闹钟", UI_ALARMS);
+    assert(ui_count(&ui) == 2);
+    const AlarmList alarms = {.slots = {
+        [2] = {7, 30, ALARM_DAILY, 1, "起床闹钟", 0},
+        [4] = {9, 0, 0x1f, 0, "工作日", 0},
+        [7] = {13, 45, 0, 1, "下午", 21000},
+    }};
+    ui_alarm_update(&ui, &alarms);
+    assert(ui_count(&ui) == 5 && ui_reminder_slot(&ui, UI_ALARMS, 1) == 2 &&
+           ui_reminder_slot(&ui, UI_ALARMS, 3) == 7);
     key(UI_CONFIRM);
     assert(ui.prefs.alarms);
     open("起床闹钟", UI_REMINDER);
     assert(!strcmp(ui_reminder_text(&ui), "起床闹钟"));
+    snapshot("alarm-details");
     key(UI_CONFIRM);
+    label("起床闹钟");
+    find("返回");
+    snapshot("alarm-page-2");
     open("返回", UI_SETTINGS);
     open("语音提示", UI_PROMPTS);
+    assert(ui_count(&ui) == 2);
+    const PromptList prompts = {.slots = {
+        [3] = {15 * 60, 18 * 60, 30, 0x1f, 1, "喝杯水，休息一会儿。"},
+    }};
+    ui_prompt_update(&ui, &prompts);
+    assert(ui_count(&ui) == 3);
     key(UI_CONFIRM);
-    open("喝水提示", UI_REMINDER);
+    open("喝杯水，休息一会儿。", UI_REMINDER);
     assert(ui.prefs.prompts && !strcmp(ui_reminder_text(&ui), "喝杯水，休息一会儿。"));
+    snapshot("prompt-details");
     key(UI_CONFIRM);
+    label("喝杯水，休息一会儿。");
     open("返回", UI_SETTINGS);
 
     open("整点报时", UI_CHIME);
@@ -270,6 +291,37 @@ static void reminders_and_access(void)
     key(UI_NEXT);
     assert(ui.screen == UI_HOME);
     label("时钟");
+}
+
+static void alarm_ring(void)
+{
+    Ui saved = ui;
+    const Alarm alarm = {7, 30, ALARM_DAILY, 1, "起床闹钟", 0};
+    ui.screen = UI_STANDBY_CLOCK;
+    ui.return_screen = UI_RADIO;
+    ui.radio = RADIO_ONLINE;
+    const unsigned epoch = ui.radio_epoch;
+    ui_alarm_ring(&ui, &alarm);
+    assert(ui.alarm_until && ui.radio == RADIO_STOPPED && ui.radio_epoch != epoch &&
+           ui_backlight(&ui) == ui.prefs.brightness && !ui_quick_volume_available(&ui));
+    snapshot("alarm-ringing");
+    key(UI_NEXT);
+    assert(!ui.alarm_until && ui.snooze_until == now + 300000 && ui.screen == UI_STANDBY_CLOCK);
+    assert(!strcmp(ui.snoozed_alarm.name, alarm.name));
+    ui_alarm_ring(&ui, &ui.snoozed_alarm);
+    key(UI_CONFIRM);
+    assert(!ui.alarm_until && ui.screen == UI_STANDBY_CLOCK && ui_backlight(&ui) == ui.prefs.brightness * 3u / 4u);
+
+    ui.screen = UI_AI;
+    ui.voice_active = true;
+    ui.dialogue = AI_REPLY;
+    ui.volume_overlay = true;
+    ui_alarm_ring(&ui, &alarm);
+    assert(!ui.voice_active && ui.dialogue == AI_IDLE && !ui.volume_overlay && !ui_eyes_animated(&ui));
+    wait_ms(60000);
+    assert(!ui.alarm_until && ui.screen == UI_AI);
+    ui = saved;
+    ui.now = ui.idle_since = now;
 }
 
 static void dialogue_and_power(void)
@@ -397,6 +449,7 @@ int main(int argc, char **argv)
     open("系统设置", UI_SETTINGS);
     display_settings();
     album_and_clock();
+    alarm_ring();
     reminders_and_access();
     dialogue_and_power();
     puts("JC-02 UI flows passed.");
