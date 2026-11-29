@@ -162,6 +162,8 @@ void app_main(void)
     UiPrefs prefs = load_prefs(&fixed_album_id);
     UiDisplayData display = {.battery = -1, .photos = {alpine, calendula, orbit}, .caption_font = caption_font};
     ui_init(&ui, &prefs, monotonic_ms(), esp_random());
+    unsigned saved_alarm_volume = alarm_sound_load_volume();
+    ui.alarm_volume = saved_alarm_volume;
     ui.fixed_album_id = fixed_album_id;
     ui.music_prefs = music_load_prefs();
     if (fixed_album_id) album_rescan();
@@ -350,8 +352,9 @@ void app_main(void)
             }
             if (local_play) ui_music_feedback(&ui, music_feedback(ui.music_session, ui.music_epoch));
         }
+        const unsigned alarm_level = ui_alarm_audio_level(&ui);
         chime_update(clock, ringing ? UI_CHIME_OFF : ui.prefs.chime, ui_volume(&ui),
-                     play || local_play || ui.voice_active || ringing,
+                     play || local_play || ui.voice_active || alarm_level != 0,
                      ui.screen == UI_CHIME, ui.chime_preview);
         if (boundary && prompt_enabled && ui.prefs.volume && ui.screen != UI_SPLASH && ui.screen != UI_OFF) {
             chime_prompt_queue(boundary, &prompts, prompt_due(&prompts, boundary), prompt_generation);
@@ -380,7 +383,11 @@ void app_main(void)
             display.album_pixels = photo_frame ? album_pixels : NULL;
             ++ui.draw_revision;
         }
-        alarm_sound_update(ringing, ui.prefs.volume);
+        alarm_sound_update(ringing, alarm_level);
+        if (ui.alarm_volume != saved_alarm_volume) {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(alarm_sound_save_volume(ui.alarm_volume));
+            saved_alarm_volume = ui.alarm_volume;
+        }
         if (ui.voice_action != UI_VOICE_NONE) {
             if (ui.screen == UI_AI) voice_command(ui.voice_session, ui.voice_action);
             ui.voice_action = UI_VOICE_NONE;

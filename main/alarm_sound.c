@@ -7,6 +7,8 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
+#include "ui.h"
 
 enum {
     BLOCK_FRAMES = BOARD_AUDIO_RADIO_HZ / 100,
@@ -16,6 +18,15 @@ static const char *const TAG = "jc02-alarm";
 static const unsigned notes[] = {880, 1047, 1319};
 static TaskHandle_t task;
 static atomic_uint volume;
+static atomic_bool scheduled_ringing;
+#ifdef CONFIG_JC02_DEBUG_KEYS
+static atomic_uint written_blocks;
+
+unsigned alarm_sound_debug_blocks(void)
+{
+    return atomic_load(&written_blocks);
+}
+#endif
 
 static void tone(int16_t *pcm, unsigned block)
 {
@@ -50,10 +61,19 @@ static void sound_worker(void *context)
             vTaskDelay(pdMS_TO_TICKS(30));
         }
         if (result == ESP_OK) {
+            bool scheduled = atomic_load(&scheduled_ringing);
             for (unsigned block = 0; (level = atomic_load(&volume)) != 0 && result == ESP_OK;
                  block = (block + 1) % PHRASE_BLOCKS) {
+                const bool current = atomic_load(&scheduled_ringing);
+                if (current != scheduled) {
+                    block = 0;
+                    scheduled = current;
+                }
                 tone(pcm, block);
                 result = board_audio_write(BOARD_AUDIO_ALARM, pcm, sizeof(pcm), level);
+#ifdef CONFIG_JC02_DEBUG_KEYS
+                if (result == ESP_OK) atomic_fetch_add(&written_blocks, 1);
+#endif
             }
             board_audio_stop(BOARD_AUDIO_ALARM);
         }
@@ -70,7 +90,32 @@ esp_err_t alarm_sound_init(void)
 
 void alarm_sound_update(bool ringing, unsigned level)
 {
-    const unsigned target = ringing ? level : 0;
-    const unsigned previous = atomic_exchange(&volume, target);
-    if (task && target && !previous) xTaskNotifyGive(task);
+    atomic_store(&scheduled_ringing, ringing);
+    const unsigned previous = atomic_exchange(&volume, level);
+    if (task && level && !previous) xTaskNotifyGive(task);
+}
+
+unsigned alarm_sound_load_volume(void)
+{
+    nvs_handle_t handle;
+    uint8_t level = UI_ALARM_VOLUME_DEFAULT;
+    if (nvs_open("jc02_ui", NVS_READONLY, &handle) == ESP_OK) {
+        esp_err_t result = nvs_get_u8(handle, "alarm_volume", &level);
+        nvs_close(handle);
+        if (result != ESP_OK || level < UI_ALARM_VOLUME_MIN || level > 100) {
+            level = UI_ALARM_VOLUME_DEFAULT;
+        }
+    }
+    return level;
+}
+
+esp_err_t alarm_sound_save_volume(unsigned level)
+{
+    nvs_handle_t handle;
+    esp_err_t result = nvs_open("jc02_ui", NVS_READWRITE, &handle);
+    if (result != ESP_OK) return result;
+    result = nvs_set_u8(handle, "alarm_volume", level);
+    if (result == ESP_OK) result = nvs_commit(handle);
+    nvs_close(handle);
+    return result;
 }

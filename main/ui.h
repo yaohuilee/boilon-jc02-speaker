@@ -13,7 +13,7 @@ typedef enum {
     UI_OFF, UI_SPLASH, UI_HOME, UI_SETTINGS, UI_RADIO, UI_LOCAL, UI_AI, UI_GALLERY,
     UI_CLOCK, UI_STANDBY_CLOCK, UI_STANDBY_PHOTO, UI_WIFI, UI_WEB, UI_BRIGHTNESS,
     UI_VOLUME, UI_STANDBY_SETTINGS, UI_CLOCK_SETTINGS, UI_ALBUM_SETTINGS, UI_ALBUM_BRIGHTNESS, UI_CHIME,
-    UI_ALARMS, UI_PROMPTS, UI_REMINDER, UI_LAYOUT, UI_RESTART, UI_SHUTDOWN,
+    UI_ALARMS, UI_PROMPTS, UI_REMINDER, UI_LAYOUT, UI_RESTART, UI_SHUTDOWN, UI_ALARM_VOLUME,
     UI_SCREEN_COUNT
 } UiScreen;
 
@@ -70,6 +70,7 @@ typedef struct {
     const MusicCatalog *music_catalog;
     uint32_t random;
     uint8_t signal, level;
+    uint8_t alarm_volume, play_timer;
     int8_t carousel_step;
     uint64_t carousel_started;
     bool picking_photo, gallery_confirm, volume_overlay, voice_active, chime_preview;
@@ -87,11 +88,11 @@ typedef struct {
     PromptList prompts;
     AlarmOccurrence next_alarm, next_prompt;
     Alarm ringing_alarm, snoozed_alarm;
-    uint64_t alarm_until, snooze_until;
+    uint64_t alarm_until, snooze_until, alarm_preview_until, play_until;
     unsigned reminder_slot, ringing_slot, snoozed_slot;
 } Ui;
 
-enum { UI_PHOTO_COUNT = 3, UI_CAROUSEL_MS = 420 };
+enum { UI_PHOTO_COUNT = 3, UI_CAROUSEL_MS = 420, UI_ALARM_VOLUME_DEFAULT = 50, UI_ALARM_VOLUME_MIN = 10 };
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -114,6 +115,8 @@ void ui_radio_catalog(Ui *ui, const RadioCatalog *catalog);
 const RadioStation *ui_radio_station(const Ui *ui);
 bool ui_music_page(const Ui *ui);
 bool ui_music_playing(const Ui *ui);
+bool ui_is_play_timer(const Ui *ui, unsigned index);
+const char *ui_play_timer_label(const Ui *ui, char *buffer, size_t capacity);
 const char *ui_music_mode_label(const Ui *ui);
 void ui_music_catalog(Ui *ui, const MusicCatalog *catalog);
 void ui_music_feedback(Ui *ui, MusicPlayback state);
@@ -131,6 +134,7 @@ void ui_reminder_next(Ui *ui, AlarmOccurrence alarm, AlarmOccurrence prompt);
 void ui_alarm_ring(Ui *ui, const Alarm *alarm, unsigned slot);
 unsigned ui_backlight(const Ui *ui);
 unsigned ui_volume(const Ui *ui);
+unsigned ui_alarm_audio_level(const Ui *ui);
 bool ui_quick_volume_available(const Ui *ui);
 bool ui_top_hold_available(const Ui *ui);
 bool ui_eyes_animated(const Ui *ui);

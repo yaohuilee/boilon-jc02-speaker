@@ -46,3 +46,7 @@ python tools/jc02_debug.py COM10 music
 相册验收可用 `STATUS` 查看 `photo_id`、`photo_frame`、`fixed_album` 和 `gallery_confirm`。在提醒详情可查看 `reminder_on` 和 `reminder_error`。`wake_ext0=1` 表示本次启动由机身上键触发 RTC EXT0 唤醒。
 
 在本地音乐页面，`MUSIC` 返回焦点曲目的 UTF‑8 名称。`STATUS` 提供曲目数、播放状态、播放序号，以及当前播放已送入 ES8311 的 PCM 帧数。
+
+闹钟验收可查看 `alarm_volume`（已保存的百分比）、`alarm_output`（试听或响铃当前输出百分比，两者均未运行时为 0）和 `alarm_blocks`（本次启动以来成功写入 ES8311 的铃声音频块数）。
+
+定时停播验收可查看 `play_timer`（0 为关闭，1、2、3 分别为 15、30、60 分钟）和 `play_until_ms`（以开机后的单调时钟计时的截止毫秒数，未开始倒计时时为 0）。`radio_station`、`radio_epoch` 和 `stations` 分别提供当前电台索引、播放序号和电台总数。

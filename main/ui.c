@@ -53,6 +53,7 @@ void ui_album_update(Ui *ui, const AlbumCatalog *catalog)
     ++ui->draw_revision;
 }
 static const unsigned standby_seconds[] = {15, 30, 60, 120, 300, 0};
+static const unsigned play_timer_minutes[] = {0, 15, 30, 60};
 static const char *const layout_labels[] = {"四宫格", "九宫格", "跑马灯"};
 static const char *const chime_labels[] = {"关闭", "语音报时", "江汉关钟声"};
 static const char *const music_modes[MUSIC_MODE_COUNT] = {"顺序播放", "列表循环", "单曲循环"};
@@ -64,7 +65,7 @@ static const char *const titles[UI_SCREEN_COUNT] = {
     [UI_STANDBY_SETTINGS] = "待机设置", [UI_CLOCK_SETTINGS] = "时钟设置",
     [UI_ALBUM_SETTINGS] = "相册设置", [UI_ALBUM_BRIGHTNESS] = "相册亮度", [UI_CHIME] = "整点报时", [UI_ALARMS] = "闹钟",
     [UI_PROMPTS] = "语音提示", [UI_REMINDER] = "提醒详情", [UI_LAYOUT] = "菜单布局",
-    [UI_RESTART] = "重启", [UI_SHUTDOWN] = "关机",
+    [UI_RESTART] = "重启", [UI_SHUTDOWN] = "关机", [UI_ALARM_VOLUME] = "闹钟音量",
 };
 static const UiChoice home[] = {
     {"收音机", NULL, ICON_RADIO, UI_RADIO}, {"本地音乐", NULL, ICON_MUSIC, UI_LOCAL},
@@ -125,6 +126,7 @@ static void set_dialogue(Ui *ui, UiDialogue state)
 
 static void show(Ui *ui, UiScreen screen, unsigned focus)
 {
+    if (screen != UI_ALARM_VOLUME) ui->alarm_preview_until = 0;
     if (screen == UI_AI && ui->screen != UI_AI && ui->dialogue == AI_IDLE) schedule_idle_eyes(ui);
     if (ui->screen == UI_GALLERY && screen != UI_GALLERY) {
         ui->gallery_confirm = false;
@@ -139,7 +141,7 @@ static void show(Ui *ui, UiScreen screen, unsigned focus)
 
 void ui_init(Ui *ui, const UiPrefs *prefs, uint64_t now, uint32_t seed)
 {
-    *ui = (Ui){.now = now, .random = seed ? seed : 1};
+    *ui = (Ui){.now = now, .random = seed ? seed : 1, .alarm_volume = UI_ALARM_VOLUME_DEFAULT};
     ui->prefs = ui_prefs_valid(prefs) ? *prefs : ui_defaults();
     ui_radio_catalog(ui, &radio_defaults);
     show(ui, UI_SPLASH, 0);
@@ -161,12 +163,12 @@ unsigned ui_count(const Ui *ui)
     switch (ui->screen) {
     case UI_HOME: return ARRAY_COUNT(home);
     case UI_SETTINGS: return ARRAY_COUNT(settings);
-    case UI_RADIO: return ui->radio_catalog->count + 1;
+    case UI_RADIO: return ui->radio_catalog->count ? ui->radio_catalog->count + 2 : 1;
     case UI_LOCAL:
-        return !ui->music_catalog ? 1 : !ui->music_catalog->count ? 2 : ui->music_catalog->count + 3;
+        return !ui->music_catalog ? 1 : !ui->music_catalog->count ? 2 : ui->music_catalog->count + 4;
     case UI_STANDBY_SETTINGS: case UI_CHIME: return 3;
     case UI_ALARMS: {
-        unsigned count = 2;
+        unsigned count = 3;
         for (unsigned slot = 0; slot < ALARM_LIMIT; ++slot) count += alarm_exists(&ui->alarms.slots[slot]);
         return count;
     }
@@ -193,9 +195,29 @@ static const char *with_unit(char *buffer, size_t capacity, unsigned value, cons
     return buffer;
 }
 
+bool ui_is_play_timer(const Ui *ui, unsigned index)
+{
+    if (ui->screen == UI_RADIO) return ui->radio_catalog->count && index == ui->radio_catalog->count;
+    return ui->screen == UI_LOCAL && ui->music_catalog && ui->music_catalog->count && index == ui->music_catalog->count + 2;
+}
+
+static unsigned timer_remaining(uint64_t until, uint64_t now)
+{
+    return until > now ? (unsigned)((until - now + 59999) / 60000) : 0;
+}
+
+const char *ui_play_timer_label(const Ui *ui, char *buffer, size_t capacity)
+{
+    if (!ui->play_timer) return "关闭";
+    if (!ui->play_until) return with_unit(buffer, capacity, play_timer_minutes[ui->play_timer], "分钟");
+    snprintf(buffer, capacity, "剩余 %u 分钟", timer_remaining(ui->play_until, ui->now));
+    return buffer;
+}
+
 UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
 {
     if (index >= ui_count(ui)) return (UiChoice){0};
+    if (ui_is_play_timer(ui, index)) return (UiChoice){"定时停止", NULL, ICON_CLOCK, ui->screen};
     const UiPrefs *p = &ui->prefs;
     switch (ui->screen) {
     case UI_HOME: return home[index];
@@ -237,6 +259,8 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
         break;
     case UI_ALARMS: {
         if (index == 0) return (UiChoice){.label = "总开关", .value = enabled(p->alarms)};
+        if (index == ui_count(ui) - 2) return (UiChoice){.label = "闹钟音量",
+            .value = with_unit(buffer, capacity, ui->alarm_volume, "%"), .target = UI_ALARM_VOLUME};
         const int slot = ui_reminder_slot(ui, UI_ALARMS, index);
         if (slot >= 0) {
             const Alarm *alarm = &ui->alarms.slots[slot];
@@ -325,16 +349,34 @@ void ui_reminder_next(Ui *ui, AlarmOccurrence alarm, AlarmOccurrence prompt)
     ++ui->draw_revision;
 }
 
+static void clear_play_timer(Ui *ui)
+{
+    ui->play_timer = 0;
+    ui->play_until = 0;
+}
+
+static void stop_radio(Ui *ui)
+{
+    ui->radio = RADIO_STOPPED;
+    ++ui->radio_epoch;
+    clear_play_timer(ui);
+    ++ui->draw_revision;
+}
+
+static void stop_music(Ui *ui)
+{
+    ui->music = MUSIC_STOPPED;
+    ++ui->music_epoch;
+    clear_play_timer(ui);
+    ++ui->draw_revision;
+}
+
 void ui_alarm_ring(Ui *ui, const Alarm *alarm, unsigned slot)
 {
-    if (ui->radio != RADIO_STOPPED) {
-        ui->radio = RADIO_STOPPED;
-        ++ui->radio_epoch;
-    }
-    if (ui_music_playing(ui)) {
-        ui->music = MUSIC_STOPPED;
-        ++ui->music_epoch;
-    }
+    if (ui->radio != RADIO_STOPPED) stop_radio(ui);
+    if (ui_music_playing(ui)) stop_music(ui);
+    clear_play_timer(ui);
+    ui->alarm_preview_until = 0;
     ui->voice_active = false;
     ui->voice_action = UI_VOICE_NONE;
     set_dialogue(ui, AI_IDLE);
@@ -370,6 +412,12 @@ unsigned ui_volume(const Ui *ui)
     return ui->screen == UI_VOLUME || ui->volume_overlay ? ui->level : ui->prefs.volume;
 }
 
+unsigned ui_alarm_audio_level(const Ui *ui)
+{
+    if (ui->alarm_until) return ui->alarm_volume;
+    return ui->alarm_preview_until ? ui->level : 0;
+}
+
 bool ui_quick_volume_available(const Ui *ui)
 {
     return !ui->alarm_until && (ui->screen == UI_RADIO || ui->screen == UI_AI || ui->screen == UI_LOCAL ||
@@ -381,7 +429,8 @@ bool ui_quick_volume_available(const Ui *ui)
 bool ui_top_hold_available(const Ui *ui)
 {
     return ui_quick_volume_available(ui) ||
-           (!ui->alarm_until && ui->screen == UI_GALLERY && !ui->picking_photo && !ui->gallery_confirm);
+           (!ui->alarm_until && (ui->screen == UI_ALARM_VOLUME ||
+            (ui->screen == UI_GALLERY && !ui->picking_photo && !ui->gallery_confirm)));
 }
 
 bool ui_eyes_animated(const Ui *ui)
@@ -443,6 +492,19 @@ static void start_radio(Ui *ui)
     ++ui->draw_revision;
 }
 
+static void start_play_timer(Ui *ui)
+{
+    if (!ui->play_until && ui->play_timer) ui->play_until = ui->now + play_timer_minutes[ui->play_timer] * 60000ULL;
+}
+
+static void change_play_timer(Ui *ui)
+{
+    ui->play_timer = (ui->play_timer + 1) % ARRAY_COUNT(play_timer_minutes);
+    ui->play_until = 0;
+    if (ui->radio != RADIO_STOPPED || ui_music_playing(ui)) start_play_timer(ui);
+    ++ui->draw_revision;
+}
+
 bool ui_music_page(const Ui *ui)
 {
     return ui->screen == UI_LOCAL ||
@@ -461,6 +523,7 @@ const char *ui_music_mode_label(const Ui *ui)
 
 static void scan_music(Ui *ui)
 {
+    clear_play_timer(ui);
     if (++ui->music_session == 0) ++ui->music_session;
     ++ui->music_epoch;
     ui->music_catalog = NULL;
@@ -488,10 +551,10 @@ void ui_radio_catalog(Ui *ui, const RadioCatalog *catalog)
     const RadioStation *selected = ui_radio_station(ui);
     ui->radio_station_id = selected ? selected->id : 0;
     if (ui->radio != RADIO_STOPPED) {
-        ui->radio = RADIO_STOPPED;
+        stop_radio(ui);
         ui->volume_overlay = false;
-        ++ui->radio_epoch;
     }
+    if (!catalog->count && (ui->screen == UI_RADIO || returning)) clear_play_timer(ui);
     if (ui->screen == UI_RADIO) {
         ui->focus = ui->radio_station;
         ui->carousel_step = 0;
@@ -504,7 +567,7 @@ void ui_music_catalog(Ui *ui, const MusicCatalog *catalog)
 {
     const bool first = ui->music_catalog == NULL;
     ui->music_catalog = catalog;
-    const unsigned last = catalog->count ? catalog->count + 2 : 1;
+    const unsigned last = catalog->count ? catalog->count + 3 : 1;
     unsigned initial = 0;
     if (first && ui->music_prefs.last_track_id) {
         for (unsigned i = 0; i < catalog->count; ++i) {
@@ -550,6 +613,7 @@ void ui_music_feedback(Ui *ui, MusicPlayback state)
         }
     }
     ui->music = state;
+    if (!ui_music_playing(ui)) clear_play_timer(ui);
     ++ui->draw_revision;
 }
 
@@ -599,27 +663,28 @@ void ui_voice_captions(Ui *ui, uint32_t session, const UiVoiceCaptions *captions
 
 static void activate_menu(Ui *ui)
 {
+    if (ui_is_play_timer(ui, ui->focus)) {
+        change_play_timer(ui);
+        return;
+    }
     if (ui->screen == UI_RADIO) {
-        if (ui->focus == ui->radio_catalog->count) {
-            ui->radio = RADIO_STOPPED;
-            ++ui->radio_epoch;
+        if (ui->focus == ui_count(ui) - 1) {
+            stop_radio(ui);
             show(ui, UI_HOME, 0);
         } else if (ui->radio != RADIO_STOPPED && ui->focus == (unsigned)ui->radio_station) {
-            ui->radio = RADIO_STOPPED;
-            ++ui->radio_epoch;
-            ++ui->draw_revision;
+            stop_radio(ui);
         } else {
             ui->radio_station = ui->focus;
             ui->radio_station_id = ui_radio_station(ui)->id;
             start_radio(ui);
+            start_play_timer(ui);
         }
         return;
     }
 
     if (ui->screen == UI_LOCAL) {
         if (ui->focus == ui_count(ui) - 1) {
-            ui->music = MUSIC_STOPPED;
-            ++ui->music_epoch;
+            stop_music(ui);
             show(ui, UI_HOME, 1);
         } else if (ui->focus == ui->music_catalog->count) {
             scan_music(ui);
@@ -628,11 +693,14 @@ static void activate_menu(Ui *ui)
             ++ui->music_prefs_revision;
             ++ui->draw_revision;
         } else {
-            const bool stop = ui_music_playing(ui) && ui->music_track == ui->focus;
-            ui->music = stop ? MUSIC_STOPPED : MUSIC_STARTING;
-            ui->music_track = ui->focus;
-            ++ui->music_epoch;
-            ++ui->draw_revision;
+            if (ui_music_playing(ui) && ui->music_track == ui->focus) stop_music(ui);
+            else {
+                ui->music = MUSIC_STARTING;
+                ui->music_track = ui->focus;
+                ++ui->music_epoch;
+                ++ui->draw_revision;
+                start_play_timer(ui);
+            }
         }
         return;
     }
@@ -703,6 +771,11 @@ static void change_settings(Ui *ui)
         p->chime = (p->chime + 1) % ARRAY_COUNT(chime_labels);
         break;
     case UI_ALARMS: case UI_PROMPTS:
+        if (ui->screen == UI_ALARMS && ui->focus == ui_count(ui) - 2) {
+            ui->level = ui->alarm_volume;
+            show(ui, UI_ALARM_VOLUME, 0);
+            return;
+        }
         if (ui->focus) {
             ui->reminder_source = ui->screen;
             ui->reminder_slot = (unsigned)ui_reminder_slot(ui, ui->screen, ui->focus);
@@ -748,7 +821,10 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     }
     if (ui->power != UI_NO_POWER_CHANGE || ui->screen == UI_SPLASH) return;
     if (key == UI_CONFIRM_HOLD) {
-        if (ui->screen == UI_GALLERY && ui_top_hold_available(ui)) {
+        if (ui->screen == UI_ALARM_VOLUME) {
+            ui->alarm_preview_until = ui->alarm_preview_until ? 0 : now + 3200;
+            ++ui->draw_revision;
+        } else if (ui->screen == UI_GALLERY && ui_top_hold_available(ui)) {
             ui->gallery_saved_until = 0;
             ui->gallery_confirm = true;
             ui->focus = 0;
@@ -780,6 +856,16 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     switch (ui->screen) {
     case UI_CLOCK: case UI_STANDBY_CLOCK: case UI_STANDBY_PHOTO:
         show(ui, ui->return_screen, ui->return_focus);
+        return;
+    case UI_ALARM_VOLUME:
+        if (key == UI_CONFIRM) {
+            ui->alarm_volume = ui->level;
+            show(ui, UI_ALARMS, 0);
+            ui->focus = ui_count(ui) - 2;
+        } else {
+            adjust(&ui->level, direction, UI_ALARM_VOLUME_MIN);
+            ++ui->draw_revision;
+        }
         return;
     case UI_BRIGHTNESS: case UI_VOLUME: case UI_ALBUM_BRIGHTNESS:
         if (key == UI_CONFIRM) {
@@ -912,6 +998,19 @@ void ui_tick(Ui *ui, uint64_t now)
     if (ui->alarm_until) {
         if (now >= ui->alarm_until) stop_alarm(ui);
         return;
+    }
+    if (ui->alarm_preview_until && now >= ui->alarm_preview_until) {
+        ui->alarm_preview_until = 0;
+        ++ui->draw_revision;
+    }
+    if (ui->play_until) {
+        if (now >= ui->play_until) {
+            if (ui->radio != RADIO_STOPPED) stop_radio(ui);
+            else if (ui_music_playing(ui)) stop_music(ui);
+            else clear_play_timer(ui);
+        } else if (timer_remaining(ui->play_until, now) != timer_remaining(ui->play_until, previous)) {
+            ++ui->draw_revision;
+        }
     }
     if (ui->screen == UI_AI && ui->dialogue == AI_IDLE && ui->eye_idle_at &&
         now >= ui->eye_idle_at && now - ui->eye_idle_at >= UI_EYE_IDLE_MS) {

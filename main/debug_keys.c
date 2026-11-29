@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "alarm_sound.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_sleep.h"
 #include "music.h"
@@ -34,14 +35,16 @@ static void handle_command(const char *line, QueueHandle_t events, const Ui *ui,
     if (strcmp(line, "JC02 PING") == 0) {
         respond("OK PONG");
     } else if (strcmp(line, "JC02 STATUS") == 0) {
-        char status[512];
+        char status[640];
         snprintf(status, sizeof(status),
                  "OK STATUS screen=%u focus=%u dialogue=%u radio=%u signal=%u volume=%u overlay=%u "
                  "alarms=%u prompts=%u ringing=%u snoozed=%u next_alarm=%" PRId64 " next_prompt=%" PRId64
                  " music=%u music_epoch=%" PRIu32 " track=%u tracks=%u media=%u pcm_frames=%" PRIu32
                  " photos=%u photo=%u photo_id=%" PRIu32 " photo_frame=%u fixed_album=%" PRIu32
                  " rotate=%u standby_photo=%u fixed_sample=%u gallery_confirm=%u reminder_on=%u reminder_error=%u"
-                 " standby_delay=%u wake_ext0=%u music_mode=%u",
+                 " standby_delay=%u wake_ext0=%u music_mode=%u"
+                 " alarm_volume=%u alarm_output=%u alarm_blocks=%u play_timer=%u play_until_ms=%" PRIu64
+                 " radio_station=%u radio_epoch=%" PRIu32 " stations=%u",
                  (unsigned)ui->screen, ui->focus, (unsigned)ui->dialogue, (unsigned)ui->radio,
                  (unsigned)ui->signal, ui_volume(ui), (unsigned)ui->volume_overlay,
                  (unsigned)ui->prefs.alarms, (unsigned)ui->prefs.prompts,
@@ -54,7 +57,9 @@ static void handle_command(const char *line, QueueHandle_t events, const Ui *ui,
                  ui->prefs.album_rotate, ui->prefs.standby_photo, ui->prefs.fixed_photo, ui->gallery_confirm,
                  ui->screen == UI_REMINDER && ui_reminder_enabled(ui), ui->reminder_save_failed,
                  ui->prefs.standby_delay, esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0,
-                 (unsigned)ui->music_prefs.mode);
+                 (unsigned)ui->music_prefs.mode, ui->alarm_volume, ui_alarm_audio_level(ui),
+                 alarm_sound_debug_blocks(), ui->play_timer, ui->play_until, ui->radio_station,
+                 ui->radio_epoch, ui->radio_catalog->count);
         respond(status);
     } else if (strcmp(line, "JC02 MUSIC") == 0) {
         if (ui->screen != UI_LOCAL || !ui->music_catalog || ui->focus >= ui->music_catalog->count) {

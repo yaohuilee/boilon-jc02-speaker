@@ -152,7 +152,7 @@ static void radio_catalog_navigation(void)
     }};
     ui_radio_catalog(&ui, &custom);
     open("收音机", UI_RADIO);
-    assert(ui_count(&ui) == 3);
+    assert(ui_count(&ui) == 4);
     label("音乐之声");
     key(UI_PREVIOUS);
     label("测试电台");
@@ -433,14 +433,14 @@ static void gallery_shortcut(void)
 static void reminders_and_access(void)
 {
     open("闹钟", UI_ALARMS);
-    assert(ui_count(&ui) == 2);
+    assert(ui_count(&ui) == 3);
     const AlarmList alarms = {.slots = {
         [2] = {7, 30, ALARM_DAILY, 1, "起床闹钟", 0},
         [4] = {9, 0, 0x1f, 0, "工作日", 0},
         [7] = {13, 45, 0, 1, "下午", 21000},
     }};
     ui_alarm_update(&ui, &alarms);
-    assert(ui_count(&ui) == 5 && ui_reminder_slot(&ui, UI_ALARMS, 1) == 2 &&
+    assert(ui_count(&ui) == 6 && ui_reminder_slot(&ui, UI_ALARMS, 1) == 2 &&
            ui_reminder_slot(&ui, UI_ALARMS, 3) == 7);
     key(UI_CONFIRM);
     assert(ui.prefs.alarms);
@@ -669,6 +669,93 @@ static void dialogue_and_power(void)
     assert(ui.power == UI_POWER_SLEEP && ui_backlight(&ui) == 0);
 }
 
+static void alarm_volume_and_preview(void)
+{
+    ui_init(&ui, NULL, now, 1);
+    wait_ms(1000);
+    ui.prefs.volume = 0;
+    open("系统设置", UI_SETTINGS);
+    open("闹钟", UI_ALARMS);
+    open("闹钟音量", UI_ALARM_VOLUME);
+    assert(ui_top_hold_available(&ui) && !ui_quick_volume_available(&ui));
+    assert(ui.level == 50 && ui_alarm_audio_level(&ui) == 0);
+    key(UI_PREVIOUS);
+    key(UI_CONFIRM_HOLD);
+    assert(ui_alarm_audio_level(&ui) == 40 && ui_volume(&ui) == 0);
+    key(UI_NEXT);
+    key(UI_NEXT);
+    assert(ui_alarm_audio_level(&ui) == 60);
+    wait_ms(3200);
+    assert(ui_alarm_audio_level(&ui) == 0);
+    key(UI_CONFIRM_HOLD);
+    key(UI_CONFIRM_HOLD);
+    assert(ui_alarm_audio_level(&ui) == 0);
+    key(UI_CONFIRM_HOLD);
+    const Alarm alarm = {7, 30, ALARM_DAILY, 1, "起床", 0};
+    ui_alarm_ring(&ui, &alarm, 0);
+    assert(ui_alarm_audio_level(&ui) == 50 && !ui.alarm_preview_until);
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_ALARM_VOLUME && ui_alarm_audio_level(&ui) == 0);
+    key(UI_CONFIRM_HOLD);
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_ALARMS && ui.alarm_volume == 60 && ui_alarm_audio_level(&ui) == 0);
+    label("闹钟音量");
+    ui_alarm_ring(&ui, &alarm, 0);
+    assert(ui_alarm_audio_level(&ui) == 60 && ui_volume(&ui) == 0);
+    key(UI_CONFIRM);
+}
+
+static void playback_timers(void)
+{
+    ui_init(&ui, NULL, now, 1);
+    wait_ms(1000);
+    ui_set_signal(&ui, 3);
+    open("收音机", UI_RADIO);
+    find("定时停止");
+    key(UI_CONFIRM);
+    assert(ui.play_timer && !ui.play_until);
+    find("经济之声");
+    key(UI_CONFIRM);
+    const uint64_t radio_until = now + 15 * 60000;
+    assert(ui.play_until == radio_until);
+    find("中国之声");
+    key(UI_CONFIRM);
+    ui_set_signal(&ui, 0);
+    ui_set_signal(&ui, 3);
+    assert(ui.play_until == radio_until);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_CLOCK);
+    wait_ms((unsigned)(radio_until - now - 1));
+    assert(ui.radio != RADIO_STOPPED);
+    wait_ms(1);
+    assert(ui.screen == UI_STANDBY_CLOCK && ui.radio == RADIO_STOPPED && !ui.play_timer && !ui.play_until);
+    key(UI_CONFIRM);
+    open("返回", UI_HOME);
+
+    open("本地音乐", UI_LOCAL);
+    const MusicCatalog catalog = {.state = MUSIC_READY, .count = 2, .ids = {15, 30},
+                                  .titles = {"第一首", "第二首"}};
+    ui_music_catalog(&ui, &catalog);
+    key(UI_CONFIRM);
+    find("定时停止");
+    key(UI_CONFIRM);
+    key(UI_CONFIRM);
+    assert(ui.play_until == now + 30 * 60000);
+    key(UI_CONFIRM);
+    assert(ui.play_until == now + 60 * 60000);
+    key(UI_CONFIRM);
+    assert(!ui.play_until && !ui.play_timer && ui_music_playing(&ui));
+    key(UI_CONFIRM);
+    const uint64_t music_until = ui.play_until;
+    ui_music_feedback(&ui, MUSIC_PLAYING);
+    ui_music_feedback(&ui, MUSIC_FINISHED);
+    assert(ui_music_playing(&ui) && ui.music_track == 1 && ui.play_until == music_until);
+    wait_ms((unsigned)(music_until - now - 1));
+    assert(ui.screen == UI_STANDBY_CLOCK && ui_music_playing(&ui));
+    wait_ms(1);
+    assert(ui.screen == UI_STANDBY_CLOCK && !ui_music_playing(&ui) && !ui.play_timer && !ui.play_until);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) frames = argv[1];
@@ -691,6 +778,8 @@ int main(int argc, char **argv)
     alarm_ring();
     reminders_and_access();
     dialogue_and_power();
+    alarm_volume_and_preview();
+    playback_timers();
     puts("JC-02 UI flows passed.");
     return 0;
 }

@@ -425,7 +425,8 @@ static void carousel(uint16_t *frame, const Ui *ui, int height, const uint8_t *f
         int w = (int)(100 - distance * 31), h = (int)(113 - distance * 34);
         int x = 120 + (int)(sinf(offset * 0.78f) * 116) - w / 2;
         const int y = BOX_Y + (height - h) / 2;
-        if ((ui->screen == UI_LOCAL && item.target == UI_LOCAL) || (ui->screen == UI_RADIO && item.icon == ICON_RADIO)) {
+        if ((ui->screen == UI_LOCAL && item.target == UI_LOCAL) ||
+            (ui->screen == UI_RADIO && item.target == UI_RADIO)) {
             const char *title = item.label;
             item.label = "";
             choice(frame, item, x, y, w, h, slot == 0, false);
@@ -497,6 +498,15 @@ static void radio_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
     static const char *const label[] = {"已停止", "正在连接", "直播中", "Wi-Fi 未连接", "缓冲中", "暂无法播放"};
     static const uint16_t color[] = {MUTED, GOLD, MINT, CORAL, GOLD, CORAL};
     char summary[64];
+    if (ui->volume_overlay) {
+        volume_overlay(frame, ui);
+        return;
+    }
+    if (ui_is_play_timer(ui, ui->focus)) {
+        center(frame, ui_play_timer_label(ui, summary, sizeof(summary)), 120, 209, 1, GOLD);
+        font_line(frame, font, "上键切换 · 长按音量", 54, 224, 230, GOLD);
+        return;
+    }
     const RadioStation *station = ui_radio_station(ui);
     if (!station) font_line(frame, font, "在 Web 配置添加电台", 38, 220, 209, MUTED);
     else if (ui->radio == RADIO_STOPPED) center(frame, label[ui->radio], 120, 209, 1, MUTED);
@@ -505,12 +515,8 @@ static void radio_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
         font_line(frame, font, station->name, 20, status_x - 9, 209, color[ui->radio]);
         text_at(frame, label[ui->radio], status_x, 209, 1, color[ui->radio]);
     }
-    if (ui->volume_overlay) {
-        volume_overlay(frame, ui);
-        return;
-    }
     const char *action = "上键播放";
-    if (ui->focus == ui->radio_catalog->count) action = "上键返回";
+    if (ui->focus == ui_count(ui) - 1) action = "上键返回";
     else if (ui->radio != RADIO_STOPPED) action = ui->focus == (unsigned)ui->radio_station ? "上键停止" : "上键切台";
     snprintf(summary, sizeof(summary), "%s · 长按音量", action);
     center(frame, summary, 120, 230, 1, GOLD);
@@ -525,6 +531,7 @@ static void music_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
     const MusicCatalog *catalog = ui->music_catalog;
     const char *status = "正在扫描 microSD";
     const char *action = "上键返回";
+    char timer[32];
     if (catalog) {
         if (catalog->state == MUSIC_CARD_ERROR) status = "无法读取 microSD";
         else if (!catalog->count) status = "未找到 MP3";
@@ -539,7 +546,10 @@ static void music_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
             snprintf(count, sizeof(count), "%u / %u", ui->focus + 1, catalog->count);
             center(frame, count, 181, 207, 1, MUTED);
         } else if (ui->focus == catalog->count) action = "上键重新扫描";
-        else if (ui->focus < ui_count(ui) - 1) {
+        else if (ui_is_play_timer(ui, ui->focus)) {
+            status = ui_play_timer_label(ui, timer, sizeof(timer));
+            action = "上键切换";
+        } else if (ui->focus < ui_count(ui) - 1) {
             status = ui_music_mode_label(ui);
             action = "上键切换";
         }
@@ -577,7 +587,7 @@ static void reminder_options(uint16_t *frame, const Ui *ui, const uint8_t *font)
 {
     enum { PAGE_ROWS = 4 };
     const unsigned count = ui_count(ui), start = ui->focus / PAGE_ROWS * PAGE_ROWS;
-    if (count == 2) {
+    if (ui_reminder_slot(ui, ui->screen, 1) < 0) {
         font_line(frame, font, "在 Web 配置添加", 19, 221, 55, MUTED);
     } else if (count > PAGE_ROWS) {
         char page[28];
@@ -972,13 +982,17 @@ static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
         break;
     }
     case UI_WIFI: case UI_WEB: access_page(frame, ui, data); break;
-    case UI_BRIGHTNESS: case UI_VOLUME: case UI_ALBUM_BRIGHTNESS: {
+    case UI_BRIGHTNESS: case UI_VOLUME: case UI_ALBUM_BRIGHTNESS: case UI_ALARM_VOLUME: {
         int level = ui->level;
         char value[12];
         snprintf(value, sizeof(value), "%d%%", level);
         center(frame, value, 120, 102, 2, GOLD);
         level_meter(frame, 151, (unsigned)level);
         center(frame, "中键减 · 下键加", 120, 181, 1, TEXT);
+        if (ui->screen == UI_ALARM_VOLUME) {
+            center(frame, ui->alarm_preview_until ? "试听中 · 长按停止" : "长按上键试听",
+                   120, 205, 1, TEXT);
+        }
         center(frame, "上键确认返回", 120, 229, 1, GOLD);
         break;
     }
