@@ -1,17 +1,17 @@
 idf_component_register(
-    SRCS "app_main.c" "ui.c" "render.c" "network.c" "radio.c" "chime.c" "chime_schedule.c" "local_tts.c"
-         "alarm_schedule.c" "alarm_store.c" "alarm_sound.c"
+    SRCS "app_main.c" "ui.c" "render.c" "network.c" "radio.c" "music.c" "chime.c" "chime_schedule.c" "local_tts.c"
+         "alarm_schedule.c" "alarm_store.c" "alarm_sound.c" "album.c" "album_web.c"
          "vendor/qrcodegen.c"
-         "board/board.c" "board/audio.c" "board/esp_lcd_panel_gc9301.c"
+         "board/board.c" "board/audio.c" "board/sd_card.c" "board/esp_lcd_panel_gc9301.c"
          "voice/binding.cc" "voice/audio_service.cc" "voice/voice.cc" "voice/device_tools.cc"
          "voice/protocol/protocol.cc" "voice/protocol/mqtt_protocol.cc" "voice/protocol/websocket_protocol.cc"
     INCLUDE_DIRS "." "board" "voice"
     PRIV_REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_spi esp_lcd
                   esp_hw_support esp_timer esp_adc nvs_flash esp_wifi esp_event esp_netif esp_http_server
                   esp_http_client esp_driver_i2c esp_driver_i2s esp_driver_usb_serial_jtag esp_rom esp_app_format
-                  app_update spi_flash esp_partition efuse esp_security mbedtls json
+                  app_update spi_flash esp_partition efuse esp_security mbedtls json fatfs esp_driver_sdmmc sdmmc
     EMBED_FILES "assets/alpine.rgb565" "assets/calendula.rgb565" "assets/orbit.rgb565"
-                "assets/caption_font.bin" "assets/chime_audio.bin"
+                "assets/caption_font.bin" "assets/chime_audio.bin" "web/album.html" "web/album.js" "vendor/gifuct.js"
 )
 idf_build_get_property(build_dir BUILD_DIR)
 idf_build_get_property(python PYTHON)

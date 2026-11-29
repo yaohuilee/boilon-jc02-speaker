@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <stdbool.h>
 
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
@@ -18,6 +19,8 @@ static const char *const TAG = "jc02-audio";
 static StaticSemaphore_t tx_lock_storage, rx_lock_storage;
 static SemaphoreHandle_t tx_lock, rx_lock;
 enum { VOICE_DMA_DESCRIPTORS = 6, VOICE_DMA_FRAMES = 240 };
+enum { MUSIC_DMA_FRAMES = BOARD_AUDIO_RADIO_HZ / 100, MUSIC_DMA_DESCRIPTORS = BOARD_AUDIO_MUSIC_QUEUE_MS / 10 };
+static const gpio_num_t amplifier = GPIO_NUM_42;
 static StaticSemaphore_t voice_drain_storage;
 static SemaphoreHandle_t voice_drain;
 static portMUX_TYPE voice_drain_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -79,6 +82,11 @@ static void clear_profile(void)
 static esp_err_t configure_profile(BoardAudioClient client)
 {
     const bool voice = client == BOARD_AUDIO_VOICE;
+    const bool music = client == BOARD_AUDIO_MUSIC;
+    if (music) {
+        ESP_RETURN_ON_ERROR(gpio_set_level(amplifier, 0), TAG, "Music amplifier off");
+        ESP_RETURN_ON_ERROR(gpio_set_direction(amplifier, GPIO_MODE_OUTPUT), TAG, "Music amplifier GPIO");
+    }
     const i2c_master_bus_config_t i2c = {
         .i2c_port = I2C_NUM_0, .sda_io_num = GPIO_NUM_1, .scl_io_num = GPIO_NUM_2,
         .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
@@ -91,6 +99,9 @@ static esp_err_t configure_profile(BoardAudioClient client)
     if (voice) {
         channel.dma_desc_num = VOICE_DMA_DESCRIPTORS;
         channel.dma_frame_num = VOICE_DMA_FRAMES;
+    } else if (music) {
+        channel.dma_desc_num = MUSIC_DMA_DESCRIPTORS;
+        channel.dma_frame_num = MUSIC_DMA_FRAMES;
     }
     ESP_RETURN_ON_ERROR(i2s_new_channel(&channel, &tx, voice ? &rx : NULL), TAG, "I2S channels");
     const i2s_std_config_t standard = {
@@ -125,7 +136,7 @@ static esp_err_t configure_profile(BoardAudioClient client)
     es8311_codec_cfg_t config = {
         .ctrl_if = control, .gpio_if = gpio,
         .codec_mode = voice ? ESP_CODEC_DEV_WORK_MODE_BOTH : ESP_CODEC_DEV_WORK_MODE_DAC,
-        .pa_pin = GPIO_NUM_42, .use_mclk = true,
+        .pa_pin = music ? -1 : amplifier, .use_mclk = true,
         .hw_gain = {.pa_voltage = 5.0, .codec_dac_voltage = 3.3},
     };
     codec = es8311_codec_new(&config);
@@ -174,7 +185,7 @@ static esp_err_t open_device(BoardAudioClient client, unsigned volume)
 
 esp_err_t board_audio_start(BoardAudioClient client, unsigned volume)
 {
-    if ((client < BOARD_AUDIO_RADIO || client > BOARD_AUDIO_ALARM) ||
+    if ((client < BOARD_AUDIO_RADIO || client > BOARD_AUDIO_MUSIC) ||
         volume > 100) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -184,7 +195,8 @@ esp_err_t board_audio_start(BoardAudioClient client, unsigned volume)
         return ESP_ERR_TIMEOUT;
     }
     xSemaphoreTake(rx_lock, portMAX_DELAY);
-    const BoardAudioClient profile = client == BOARD_AUDIO_VOICE ? BOARD_AUDIO_VOICE : BOARD_AUDIO_RADIO;
+    const BoardAudioClient profile = client == BOARD_AUDIO_VOICE || client == BOARD_AUDIO_MUSIC
+                                     ? client : BOARD_AUDIO_RADIO;
     esp_err_t result = open_device(profile, volume);
     if (result == ESP_OK) {
         owner = client;
@@ -203,11 +215,21 @@ void board_audio_stop(BoardAudioClient client)
     if (client != BOARD_AUDIO_NONE && owner == client) {
         xSemaphoreTake(rx_lock, portMAX_DELAY);
         esp_codec_dev_set_out_mute(device, true);
+        if (client == BOARD_AUDIO_MUSIC) gpio_set_level(amplifier, 0);
         esp_codec_dev_close(device);
         owner = BOARD_AUDIO_NONE;
         xSemaphoreGive(rx_lock);
     }
     xSemaphoreGive(tx_lock);
+}
+
+esp_err_t board_audio_music_enable(void)
+{
+    xSemaphoreTake(tx_lock, portMAX_DELAY);
+    const esp_err_t result = owner == BOARD_AUDIO_MUSIC
+                             ? gpio_set_level(amplifier, 1) : ESP_ERR_INVALID_STATE;
+    xSemaphoreGive(tx_lock);
+    return result;
 }
 
 esp_err_t board_audio_write(BoardAudioClient client, void *pcm, size_t bytes, unsigned volume)

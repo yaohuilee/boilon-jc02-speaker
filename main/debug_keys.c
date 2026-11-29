@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "driver/usb_serial_jtag.h"
+#include "esp_sleep.h"
+#include "music.h"
 
 static bool enabled;
 
@@ -32,16 +34,35 @@ static void handle_command(const char *line, QueueHandle_t events, const Ui *ui,
     if (strcmp(line, "JC02 PING") == 0) {
         respond("OK PONG");
     } else if (strcmp(line, "JC02 STATUS") == 0) {
-        char status[256];
+        char status[512];
         snprintf(status, sizeof(status),
                  "OK STATUS screen=%u focus=%u dialogue=%u radio=%u signal=%u volume=%u overlay=%u "
-                 "alarms=%u prompts=%u ringing=%u snoozed=%u next_alarm=%" PRId64 " next_prompt=%" PRId64,
+                 "alarms=%u prompts=%u ringing=%u snoozed=%u next_alarm=%" PRId64 " next_prompt=%" PRId64
+                 " music=%u music_epoch=%" PRIu32 " track=%u tracks=%u media=%u pcm_frames=%" PRIu32
+                 " photos=%u photo=%u photo_id=%" PRIu32 " photo_frame=%u fixed_album=%" PRIu32
+                 " rotate=%u standby_photo=%u fixed_sample=%u gallery_confirm=%u reminder_on=%u reminder_error=%u"
+                 " standby_delay=%u wake_ext0=%u",
                  (unsigned)ui->screen, ui->focus, (unsigned)ui->dialogue, (unsigned)ui->radio,
                  (unsigned)ui->signal, ui_volume(ui), (unsigned)ui->volume_overlay,
                  (unsigned)ui->prefs.alarms, (unsigned)ui->prefs.prompts,
                  (unsigned)(ui->alarm_until != 0), (unsigned)(ui->snooze_until != 0),
-                 (int64_t)ui->next_alarm.at, (int64_t)ui->next_prompt.at);
+                 (int64_t)ui->next_alarm.at, (int64_t)ui->next_prompt.at,
+                 (unsigned)ui->music, ui->music_epoch, ui->music_track,
+                 ui->music_catalog ? ui->music_catalog->count : 0,
+                 ui->music_catalog ? 1u + (unsigned)ui->music_catalog->state : 0u, music_pcm_frames(),
+                 ui_photo_count(ui), ui->photo, ui_photo_id(ui), display->album_frame, ui->fixed_album_id,
+                 ui->prefs.album_rotate, ui->prefs.standby_photo, ui->prefs.fixed_photo, ui->gallery_confirm,
+                 ui->screen == UI_REMINDER && ui_reminder_enabled(ui), ui->reminder_save_failed,
+                 ui->prefs.standby_delay, esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0);
         respond(status);
+    } else if (strcmp(line, "JC02 MUSIC") == 0) {
+        if (ui->screen != UI_LOCAL || !ui->music_catalog || ui->focus >= ui->music_catalog->count) {
+            respond("ERR MUSIC NO TRACK");
+        } else {
+            char status[MUSIC_TITLE_BYTES + 12];
+            snprintf(status, sizeof(status), "OK MUSIC %s", ui->music_catalog->titles[ui->focus]);
+            respond(status);
+        }
     } else if (strcmp(line, "JC02 WEB") == 0) {
         if (ui->screen != UI_WEB || !display->web_url || !ui->web_code) respond("ERR WEB CLOSED");
         else {

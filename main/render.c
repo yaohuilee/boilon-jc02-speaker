@@ -24,7 +24,7 @@ typedef struct { uint16_t code, offset; uint8_t width; } Glyph;
 #define CORAL RGB(255, 183, 166)
 #define MINT RGB(165, 224, 201)
 
-enum { BOX_X = 12, BOX_Y = 40, BOX = 216, FONT_HEIGHT = 18, PHOTO_SIZE = 180,
+enum { BOX_X = 12, BOX_Y = 40, BOX = 216, FONT_HEIGHT = 18, PHOTO_SIZE = ALBUM_SIDE,
        GIF_FRAMES = 10, GIF_FRAME_MS = 210 };
 enum { FOOTER_TEXT_Y = 272, FOOTER_INSET = 40 };
 
@@ -407,7 +407,7 @@ static void choice(uint16_t *frame, UiChoice item, int x, int y, int w, int h, b
     } else center(frame, item.label, x + w / 2, y + (h - FONT_HEIGHT) / 2, 1, fg);
 }
 
-static void carousel(uint16_t *frame, const Ui *ui, int height)
+static void carousel(uint16_t *frame, const Ui *ui, int height, const uint8_t *font)
 {
     const int count = ui_count(ui);
     const float progress = ui->carousel_step ? (float)(ui->now - ui->carousel_started) / UI_CAROUSEL_MS : 1.0f;
@@ -417,20 +417,41 @@ static void carousel(uint16_t *frame, const Ui *ui, int height)
         const int slot = order[i];
         const float offset = slot + movement;
         if (fabsf(offset) > 1.30f || (slot == -2 && ui->carousel_step <= 0) || (slot == 2 && ui->carousel_step >= 0)) continue;
-        int index = ((int)ui->focus + slot + count) % count;
+        int index = ((int)ui->focus + slot + 2 * count) % count;
+        if (count == 1 && slot) continue;
         char value[24];
         UiChoice item = ui_choice(ui, index, value, sizeof(value));
         float distance = fminf(1.15f, fabsf(offset));
         int w = (int)(100 - distance * 31), h = (int)(113 - distance * 34);
         int x = 120 + (int)(sinf(offset * 0.78f) * 116) - w / 2;
-        choice(frame, item, x, BOX_Y + (height - h) / 2, w, h, slot == 0, false);
+        const int y = BOX_Y + (height - h) / 2;
+        if (ui->screen == UI_LOCAL && item.target == UI_LOCAL) {
+            const char *title = item.label;
+            item.label = "";
+            choice(frame, item, x, y, w, h, slot == 0, false);
+            const int top = y + (item.icon == ICON_MUSIC ? h / 2 + 5 : (h - FONT_HEIGHT) / 2);
+            const uint16_t color = slot == 0 ? INK : TEXT;
+            if (item.icon == ICON_NONE) {
+                int width = 0;
+                for (const char *next = title; *next;) {
+                    const unsigned code = next_code(&next);
+                    width += caption_glyph(font, code) ? 15 : find_glyph(code)->width;
+                }
+                font_line(frame, font, title, x + (w - width) / 2, x + w, top, color);
+                continue;
+            }
+            const char *rest = font_line(frame, font, title, x + 6, x + w - 6, top, color);
+            if (top + 2 * FONT_HEIGHT + 1 <= y + h - 3) {
+                font_line(frame, font, rest, x + 6, x + w - 6, top + FONT_HEIGHT + 1, color);
+            }
+        } else choice(frame, item, x, y, w, h, slot == 0, false);
     }
 }
 
-static void menu(uint16_t *frame, const Ui *ui)
+static void menu(uint16_t *frame, const Ui *ui, const uint8_t *font)
 {
-    if (ui->screen == UI_RADIO || ui->prefs.layout == UI_CAROUSEL) {
-        carousel(frame, ui, ui->screen == UI_RADIO ? 161 : BOX);
+    if (ui->screen == UI_RADIO || ui->screen == UI_LOCAL || ui->prefs.layout == UI_CAROUSEL) {
+        carousel(frame, ui, ui->screen == UI_RADIO || ui->screen == UI_LOCAL ? 161 : BOX, font);
         return;
     }
     int columns = ui->prefs.layout == UI_GRID4 ? 2 : 3;
@@ -490,7 +511,37 @@ static void radio_summary(uint16_t *frame, const Ui *ui)
     center(frame, summary, 120, 230, 1, GOLD);
 }
 
-static void options(uint16_t *frame, const Ui *ui)
+static void music_summary(uint16_t *frame, const Ui *ui, const uint8_t *font)
+{
+    if (ui->volume_overlay) {
+        volume_overlay(frame, ui);
+        return;
+    }
+    const MusicCatalog *catalog = ui->music_catalog;
+    const char *status = "正在扫描 microSD";
+    const char *action = "上键返回";
+    if (catalog) {
+        if (catalog->state == MUSIC_CARD_ERROR) status = "无法读取 microSD";
+        else if (!catalog->count) status = "未找到 MP3";
+        else {
+            static const char *const labels[] = {"已停止", "正在打开", "播放中", "暂无法播放"};
+            status = labels[ui->music];
+        }
+        if (ui->focus < catalog->count) {
+            action = !ui_music_playing(ui) ? "上键播放" :
+                     ui->music_track == ui->focus ? "上键停止" : "上键切曲";
+            char count[18];
+            snprintf(count, sizeof(count), "%u / %u", ui->focus + 1, catalog->count);
+            center(frame, count, 181, 207, 1, MUTED);
+        } else if (ui->focus == catalog->count) action = "上键重新扫描";
+    }
+    font_line(frame, font, status, 25, 218, 207, ui->music == MUSIC_PLAYING ? MINT : GOLD);
+    char help[48];
+    snprintf(help, sizeof(help), "%s · 长按音量", action);
+    font_line(frame, font, help, 27, 224, 230, TEXT);
+}
+
+static void options(uint16_t *frame, const Ui *ui, const uint8_t *font)
 {
     int top = BOX_Y + 38;
     if (ui->screen == UI_CHIME) {
@@ -502,8 +553,14 @@ static void options(uint16_t *frame, const Ui *ui)
     const int height = smaller(41, (BOX_Y + BOX - top - 5 * ((int)count - 1)) / (int)count);
     for (unsigned i = 0; i < count; ++i) {
         char value[32];
-        choice(frame, ui_choice(ui, i, value, sizeof(value)), BOX_X + 2, top + i * (height + 5),
-               BOX - 4, height, ui->focus == i, false);
+        UiChoice item = ui_choice(ui, i, value, sizeof(value));
+        const int y = top + i * (height + 5);
+        const bool focused = ui->focus == i;
+        const bool fixed_image = ui->screen == UI_ALBUM_SETTINGS && i == 1 && !ui->prefs.album_rotate;
+        const char *name = item.value;
+        if (fixed_image) item.value = "";
+        choice(frame, item, BOX_X + 2, y, BOX - 4, height, focused, false);
+        if (fixed_image) font_line(frame, font, name, 104, 216, y + (height - FONT_HEIGHT) / 2, focused ? INK : GOLD);
     }
 }
 
@@ -542,8 +599,8 @@ static void alarm_info(uint16_t *frame, const Alarm *alarm, const uint8_t *font,
         icon(frame, ICON_CLOCK, 120, 76, 42, GOLD);
         center(frame, "闹钟", 120, 104, 1, CREAM);
     }
-    center(frame, time_text, 120, ringing ? 131 : 83, 2, GOLD);
-    const int y = ringing ? 189 : 136;
+    center(frame, time_text, 120, ringing ? 131 : 66, 2, GOLD);
+    const int y = ringing ? 189 : 110;
     const char *rest = font_line(frame, font, alarm->name, 22, 220, y, TEXT);
     font_line(frame, font, rest, 22, 220, y + 21, TEXT);
     if (!ringing) {
@@ -551,15 +608,14 @@ static void alarm_info(uint16_t *frame, const Alarm *alarm, const uint8_t *font,
         if (alarm->date) {
             char date[11];
             alarm_date_format(alarm->date, date);
-            center(frame, date, 120, 187, 1, GOLD);
-        } else if (alarm->days == ALARM_DAILY) center(frame, "每天", 120, 187, 1, GOLD);
+            center(frame, date, 120, 166, 1, GOLD);
+        } else if (alarm->days == ALARM_DAILY) center(frame, "每天", 120, 166, 1, GOLD);
         else {
             for (unsigned i = 0; i < 7; ++i) {
-                center(frame, days[i], 43 + i * 26, 187, 1, alarm->days & (1u << i) ? GOLD : MUTED);
+                center(frame, days[i], 43 + i * 26, 166, 1, alarm->days & (1u << i) ? GOLD : MUTED);
             }
         }
-        center(frame, alarm->enabled ? "开启" : "关闭", 120, 217, 1, TEXT);
-        center(frame, "上键返回", 120, 242, 1, MUTED);
+        center(frame, alarm->enabled ? "开启" : "关闭", 120, 184, 1, TEXT);
     } else {
         font_line(frame, font, "上键停止", 75, 220, 235, MUTED);
         font_line(frame, font, "下键 5 分钟后再响", 47, 220, 256, MUTED);
@@ -574,14 +630,14 @@ static void prompt_info(uint16_t *frame, const Prompt *prompt, const uint8_t *fo
                  (unsigned)prompt->start / 60, (unsigned)prompt->start % 60,
                  (unsigned)prompt->end / 60, (unsigned)prompt->end % 60, (unsigned)prompt->interval);
     } else snprintf(times, sizeof(times), "%02u:%02u", (unsigned)prompt->start / 60, (unsigned)prompt->start % 60);
-    center(frame, times, 120, 53, 1, GOLD);
+    text_at(frame, times, 15, 53, 1, GOLD);
+    center(frame, prompt->enabled ? "开启" : "关闭", 201, 53, 1, TEXT);
     static const char *const days[] = {"一", "二", "三", "四", "五", "六", "日"};
     for (unsigned i = 0; i < 7; ++i) {
         center(frame, days[i], 43 + i * 26, 76, 1, prompt->days & (1u << i) ? GOLD : MUTED);
     }
-    center(frame, prompt->enabled ? "开启" : "关闭", 120, 99, 1, TEXT);
     const char *text = prompt->text;
-    for (int y = 126; *text && y <= 240; y += 19) {
+    for (int y = 101; *text && y <= 200; y += 19) {
         text = font_line(frame, font, text, 14, 226, y, TEXT);
     }
 }
@@ -729,9 +785,19 @@ static void clock_view(uint16_t *frame, const Ui *ui, const struct tm *clock, ti
 
 static void photo(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
 {
-    const uint8_t *source = data->photos[ui->photo];
+    const bool uploaded = ui->photo >= UI_PHOTO_COUNT;
+    const uint8_t *source = uploaded ? data->album_pixels : data->photos[ui->photo];
+    if (ui->screen == UI_GALLERY) {
+        if (uploaded) {
+            const char *name = ui->album.entries[ui->photo - UI_PHOTO_COUNT].name;
+            font_line(frame, data->caption_font, name, 30, 210, 35, TEXT);
+        }
+        const char *help = ui->picking_photo ? "上键选定" : ui->gallery_saved_until ? "已设为待机图片"
+                                                   : "短按返回 · 长按设为待机";
+        if (!ui->gallery_confirm) font_line(frame, data->caption_font, help, 30, 210, 234, GOLD);
+    }
     if (!source) {
-        center(frame, "相册为空", 120, 129, 1, MUTED);
+        center(frame, "图片未就绪", 120, 129, 1, MUTED);
         return;
     }
     if (ui->photo == 2) source += (ui->now / GIF_FRAME_MS % GIF_FRAMES) * PHOTO_SIZE * PHOTO_SIZE * 2;
@@ -741,7 +807,15 @@ static void photo(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
             frame[(y + 53) * LCD_WIDTH + x + 30] = source[index] | (uint16_t)(source[index + 1] << 8);
         }
     }
-    if (ui->screen == UI_GALLERY) center(frame, ui->picking_photo ? "上键选定" : "上键返回", 120, 234, 1, GOLD);
+}
+
+static void gallery_confirmation(uint16_t *frame, const Ui *ui, const uint8_t *font)
+{
+    rounded(frame, 18, 155, 204, 95, 11, PANEL, PANEL, OUTLINE);
+    font_line(frame, font, "设为固定待机图片？", 52, 215, 168, TEXT);
+    for (unsigned i = 0; i < 2; ++i) {
+        choice(frame, ui_choice(ui, i, NULL, 0), 25 + i * 96, 200, 92, 36, ui->focus == i, false);
+    }
 }
 
 static int eye_pulse(uint64_t age, unsigned start, unsigned duration, int distance)
@@ -856,10 +930,6 @@ static void dialogue_status(uint16_t *frame, const char *status)
 static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
 {
     switch (ui->screen) {
-    case UI_LOCAL:
-        center(frame, "本地音乐待接入", 120, 122, 1, GOLD);
-        center(frame, "上键返回", 120, 231, 1, TEXT);
-        break;
     case UI_AI: {
         const char *const words[] = {
             [AI_IDLE] = "待命", [AI_CONNECTING] = "连接中", [AI_BINDING] = "等待绑定",
@@ -903,12 +973,19 @@ static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
         center(frame, "上键确认返回", 120, 229, 1, GOLD);
         break;
     }
-    case UI_GALLERY: photo(frame, ui, data); break;
+    case UI_GALLERY:
+        photo(frame, ui, data);
+        if (ui->gallery_confirm) gallery_confirmation(frame, ui, data->caption_font);
+        break;
     case UI_ALARMS: case UI_PROMPTS: reminder_options(frame, ui, data->caption_font); break;
     case UI_REMINDER:
         if (ui->reminder_source == UI_ALARMS) {
             alarm_info(frame, &ui->alarms.slots[ui->reminder_slot], data->caption_font, false);
         } else prompt_info(frame, &ui->prompts.slots[ui->reminder_slot], data->caption_font);
+        if (ui->reminder_save_failed) font_line(frame, data->caption_font, "保存失败，请重试", 61, 224, 35, CORAL);
+        for (unsigned i = 0; i < 2; ++i) {
+            choice(frame, ui_choice(ui, i, NULL, 0), 14 + i * 108, 224, 104, 32, ui->focus == i, false);
+        }
         break;
     case UI_RESTART: case UI_SHUTDOWN:
         center(frame, ui->screen == UI_SHUTDOWN ? "确认关机？" : "确认重启？", 120, 121, 1, CORAL);
@@ -916,7 +993,7 @@ static void content(uint16_t *frame, const Ui *ui, const UiDisplayData *data)
             choice(frame, ui_choice(ui, index, NULL, 0), 14 + index * 108, 207, 104, 45, ui->focus == index, index == 1);
         }
         break;
-    default: options(frame, ui); break;
+    default: options(frame, ui, data->caption_font);
     }
 }
 
@@ -955,8 +1032,9 @@ void ui_render(uint16_t *frame, const Ui *ui, time_t utc, const UiDisplayData *d
     else {
         draw_frame(frame, ui, clock, data->battery);
         if (ui_is_menu(ui->screen)) {
-            menu(frame, ui);
+            menu(frame, ui, data->caption_font);
             if (ui->screen == UI_RADIO) radio_summary(frame, ui);
+            else if (ui->screen == UI_LOCAL) music_summary(frame, ui, data->caption_font);
         } else content(frame, ui, data);
     }
 }

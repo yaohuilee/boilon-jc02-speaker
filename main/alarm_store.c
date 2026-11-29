@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "nvs.h"
 
 typedef struct { uint8_t version; AlarmList list; } StoredAlarms;
@@ -13,6 +14,7 @@ typedef struct {
 typedef struct { uint8_t version; PromptList list; } StoredPrompts;
 enum { STORE_VERSION = 2, PROMPT_VERSION = 1 };
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t writer;
 static AlarmList current;
 static PromptList prompts;
 static unsigned revision = 1;
@@ -63,6 +65,8 @@ static esp_err_t load_prompts(nvs_handle_t nvs)
 
 esp_err_t alarm_store_init(void)
 {
+    writer = xSemaphoreCreateMutex();
+    if (!writer) return ESP_ERR_NO_MEM;
     nvs_handle_t nvs;
     const esp_err_t result = nvs_open("jc02_alarms", NVS_READONLY, &nvs);
     if (result == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
@@ -96,8 +100,13 @@ static esp_err_t save_blob(const char *key, const void *data, size_t size)
 esp_err_t alarm_store_save(unsigned expected_revision, unsigned slot, const Alarm *alarm)
 {
     if (slot >= ALARM_LIMIT || (alarm && !alarm_valid(alarm))) return ESP_ERR_INVALID_ARG;
+    if (!writer) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(writer, portMAX_DELAY);
     StoredAlarms saved = {.version = STORE_VERSION};
-    if (alarm_store_read(&saved.list, 0) != expected_revision) return ESP_ERR_INVALID_STATE;
+    if (alarm_store_read(&saved.list, 0) != expected_revision) {
+        xSemaphoreGive(writer);
+        return ESP_ERR_INVALID_STATE;
+    }
     saved.list.slots[slot] = alarm ? *alarm : (Alarm){0};
     const esp_err_t result = save_blob("schedule", &saved, sizeof(saved));
     if (result == ESP_OK) {
@@ -106,6 +115,7 @@ esp_err_t alarm_store_save(unsigned expected_revision, unsigned slot, const Alar
         if (++revision == 0) ++revision;
         portEXIT_CRITICAL(&lock);
     }
+    xSemaphoreGive(writer);
     return result;
 }
 
@@ -121,8 +131,13 @@ unsigned prompt_store_read(PromptList *list, unsigned known_revision)
 esp_err_t prompt_store_save(unsigned expected_revision, unsigned slot, const Prompt *prompt)
 {
     if (slot >= PROMPT_LIMIT || (prompt && !prompt_valid(prompt))) return ESP_ERR_INVALID_ARG;
+    if (!writer) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(writer, portMAX_DELAY);
     StoredPrompts saved = {.version = PROMPT_VERSION};
-    if (prompt_store_read(&saved.list, 0) != expected_revision) return ESP_ERR_INVALID_STATE;
+    if (prompt_store_read(&saved.list, 0) != expected_revision) {
+        xSemaphoreGive(writer);
+        return ESP_ERR_INVALID_STATE;
+    }
     saved.list.slots[slot] = prompt ? *prompt : (Prompt){0};
     const esp_err_t result = save_blob("prompts", &saved, sizeof(saved));
     if (result == ESP_OK) {
@@ -131,5 +146,6 @@ esp_err_t prompt_store_save(unsigned expected_revision, unsigned slot, const Pro
         if (++prompt_revision == 0) ++prompt_revision;
         portEXIT_CRITICAL(&lock);
     }
+    xSemaphoreGive(writer);
     return result;
 }

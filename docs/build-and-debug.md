@@ -34,6 +34,7 @@ python tools/jc02_debug.py COM10 key confirm
 python tools/jc02_debug.py COM10 key confirm_hold
 python tools/jc02_debug.py COM10 status
 python tools/jc02_debug.py COM10 web
+python tools/jc02_debug.py COM10 music
 ```
 
 按键名称为 `confirm`（上键）、`previous`（中键）、`next`（下键）和 `confirm_hold`（长按上键）。长按模拟的是应用按键事件，例如调出播放中的收音机音量，深度休眠唤醒仍需要实物按键。
@@ -41,3 +42,7 @@ python tools/jc02_debug.py COM10 web
 测试程序也可以直接以 115200 波特率发送 `JC02 PING`、`JC02 KEY confirm`、`JC02 STATUS` 等 ASCII 命令，每条以换行结束。设备日志和应答共用同一串口。一次发送一条命令并等候以 `JC02 OK` 或 `JC02 ERR` 开头的应答。`JC02 OK KEY` 表示按键已入队，后续可轮询 `STATUS` 等待界面进入预期状态。`screen`、`dialogue` 和 `radio` 的数值对应 `main/ui.h` 中的枚举。队列满时会返回 `JC02 ERR BUSY`。
 
 `STATUS` 还提供闹钟和语音提示总开关、响铃与稍后再响状态，以及下一次触发的 Unix 时间戳（无排期时为 0）。`WEB` 仅在设备显示 Web 配置页时返回屏幕上的网址和当前登录码，供局域网端到端测试。
+
+相册验收可用 `STATUS` 查看 `photo_id`、`photo_frame`、`fixed_album` 和 `gallery_confirm`。在提醒详情可查看 `reminder_on` 和 `reminder_error`。`wake_ext0=1` 表示本次启动由机身上键触发 RTC EXT0 唤醒。
+
+在本地音乐页面，`MUSIC` 返回焦点曲目的 UTF‑8 名称。`STATUS` 提供曲目数、播放状态、播放序号，以及当前播放已送入 ES8311 的 PCM 帧数。

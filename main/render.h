@@ -15,6 +15,8 @@ typedef struct {
     int qr_size;
     int battery;
     const uint8_t *photos[UI_PHOTO_COUNT];
+    const uint8_t *album_pixels;
+    unsigned album_frame;
     const uint8_t *caption_font;
 } UiDisplayData;
 

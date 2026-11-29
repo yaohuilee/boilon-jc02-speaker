@@ -9,6 +9,7 @@ JC‑02 自研代码、项目文档和本项目制作的素材采用根目录的
 | 小智协议与音频服务 | 基于 `xiaozhi-esp32` v2.6.0（`4de00ae`）适配 MQTT＋UDP、WebSocket 及音频任务。保留上游 MIT 版权声明和许可。JC‑02 自有界面、按键和板级音频驱动独立维护。[上游源码](https://github.com/78/xiaozhi-esp32/tree/v2.6.0) · [随仓库保留的许可](main/voice/protocol/LICENSE) · [适配说明](docs/voice-and-chime.md) |
 | GC9309NA LCD 驱动 | 来自官方小智 v2.2.4 的 `jiuchuan-s3` 板卡，带 Espressif 版权声明，使用 Apache‑2.0。[驱动源码](main/board/esp_lcd_panel_gc9301.c) · [许可文本](main/board/LICENSE-APACHE-2.0.txt) |
 | QR Code generator | Project Nayuki QR Code generator v1.8.0，MIT 声明保留在 C 源码和头文件中。[源码与声明](main/vendor/qrcodegen.c) |
+| Web 相册 GIF 解码 | `gifuct-js` 2.1.2 和 `js-binary-schema-parser` 2.0.3，由 esbuild 0.25.12 合为离线浏览器脚本。两个组件使用相同的 MIT 版权声明。[GIF 解码](https://github.com/matt-way/gifuct-js) · [二进制解析](https://github.com/matt-way/jsBinarySchemaParser) · [许可文本](main/vendor/LICENSE-gifuct.txt) |
 | Noto Sans CJK SC | 菜单字形及小智字幕位图源自 Noto Sans CJK SC Regular，© 2014–2021 Adobe，采用 SIL OFL 1.1。[上游字体](https://github.com/notofonts/noto-cjk/tree/Sans2.004/Sans/OTF/SimplifiedChinese) · [许可文本](main/assets/OFL-1.1.txt) |
 
 ## 构建时取得的依赖

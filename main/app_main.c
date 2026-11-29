@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "album.h"
 #include "alarm_sound.h"
 #include "alarm_store.h"
 #include "audio.h"
@@ -11,12 +12,14 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
+#include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "network.h"
+#include "music.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "radio.h"
@@ -31,7 +34,7 @@
 enum { PREFS_VERSION = 1, KEY_POLL_MS = 5, DEBOUNCE_MS = 20, TOP_HOLD_MS = 650 };
 static const char *const TAG = "jc02";
 static QueueHandle_t events;
-static atomic_bool volume_hold_allowed;
+static atomic_bool top_hold_allowed;
 extern const uint8_t alpine[] asm("_binary_alpine_rgb565_start");
 extern const uint8_t calendula[] asm("_binary_calendula_rgb565_start");
 extern const uint8_t caption_font[] asm("_binary_caption_font_bin_start");
@@ -44,26 +47,28 @@ static uint64_t monotonic_ms(void)
     return esp_timer_get_time() / 1000;
 }
 
-static UiPrefs load_prefs(void)
+static UiPrefs load_prefs(uint32_t *fixed_album_id)
 {
     nvs_handle_t nvs;
     if (nvs_open("jc02_ui", NVS_READONLY, &nvs) != ESP_OK) return ui_defaults();
     StoredPrefs stored = {0};
     size_t size = sizeof(stored);
     esp_err_t result = nvs_get_blob(nvs, "prefs", &stored, &size);
+    nvs_get_u32(nvs, "fixed_album", fixed_album_id);
     nvs_close(nvs);
     if (result != ESP_OK || size != sizeof(stored) || stored.version != PREFS_VERSION ||
         !ui_prefs_valid(&stored.value)) return ui_defaults();
     return stored.value;
 }
 
-static esp_err_t save_prefs(const UiPrefs *prefs)
+static esp_err_t save_prefs(const UiPrefs *prefs, uint32_t fixed_album_id)
 {
     nvs_handle_t nvs;
     esp_err_t result = nvs_open("jc02_ui", NVS_READWRITE, &nvs);
     if (result != ESP_OK) return result;
     const StoredPrefs stored = {.version = PREFS_VERSION, .value = *prefs};
     result = nvs_set_blob(nvs, "prefs", &stored, sizeof(stored));
+    if (result == ESP_OK) result = nvs_set_u32(nvs, "fixed_album", fixed_album_id);
     if (result == ESP_OK) result = nvs_commit(nvs);
     nvs_close(nvs);
     return result;
@@ -86,7 +91,7 @@ static void buttons(void *context)
             }
             if (level != keys[i].stable && now - keys[i].since >= DEBOUNCE_MS) {
                 keys[i].stable = level;
-                if (i == UI_CONFIRM && level && atomic_load(&volume_hold_allowed)) {
+                if (i == UI_CONFIRM && level && atomic_load(&top_hold_allowed)) {
                     top_deferred = true;
                     top_pressed_at = now;
                 } else if (level || (i == UI_CONFIRM && top_deferred)) {
@@ -113,6 +118,7 @@ static void transition_power(UiPower action)
     while (board_key(UI_CONFIRM)) vTaskDelay(1);
     vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
     while (board_key(UI_CONFIRM)) vTaskDelay(1);
+    ESP_LOGI(TAG, "Entering deep sleep, EXT0 top-key wake");
     board_sleep();
 }
 
@@ -120,6 +126,7 @@ void app_main(void)
 {
     ESP_ERROR_CHECK(board_init());
     ESP_LOGI(TAG, "LCD, backlight and key GPIO ready");
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) ESP_LOGI(TAG, "Deep-sleep wake: EXT0 top key");
     esp_err_t nvs_status = nvs_flash_init();
     if (nvs_status != ESP_OK) ESP_LOGW(TAG, "Settings storage unavailable: %s", esp_err_to_name(nvs_status));
     ESP_ERROR_CHECK_WITHOUT_ABORT(alarm_store_init());
@@ -127,6 +134,9 @@ void app_main(void)
     if (net_status != ESP_OK) ESP_LOGW(TAG, "Network unavailable: %s", esp_err_to_name(net_status));
     board_audio_init();
     ESP_ERROR_CHECK_WITHOUT_ABORT(radio_init());
+    ESP_ERROR_CHECK_WITHOUT_ABORT(sd_card_init());
+    ESP_ERROR_CHECK_WITHOUT_ABORT(music_init());
+    ESP_ERROR_CHECK_WITHOUT_ABORT(album_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(voice_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(chime_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(alarm_sound_init());
@@ -138,9 +148,15 @@ void app_main(void)
     ESP_ERROR_CHECK(xTaskCreate(buttons, "keys", 2048, NULL, 6, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
     static Ui ui;
-    UiPrefs prefs = load_prefs();
+    uint32_t fixed_album_id = 0;
+    UiPrefs prefs = load_prefs(&fixed_album_id);
     UiDisplayData display = {.battery = -1, .photos = {alpine, calendula, orbit}, .caption_font = caption_font};
     ui_init(&ui, &prefs, monotonic_ms(), esp_random());
+    ui.fixed_album_id = fixed_album_id;
+    if (fixed_album_id) album_rescan();
+    uint8_t *album_pixels = heap_caps_malloc(ALBUM_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    static AlbumCatalog photos;
+    unsigned album_revision = 0;
 #ifdef CONFIG_JC02_DEBUG_KEYS
     ESP_ERROR_CHECK_WITHOUT_ABORT(debug_keys_init());
 #endif
@@ -151,6 +167,8 @@ void app_main(void)
     AlarmClock alarm_clock = {0};
     static AlarmList alarms;
     static PromptList prompts;
+    static MusicCatalog tracks;
+    unsigned catalog_revision = 0;
     unsigned alarm_revision = 0, prompt_revision = 0, prompt_generation = 0;
     time_t reminder_minute = -1;
     bool alarm_was_enabled = false, prompt_was_enabled = false;
@@ -189,7 +207,7 @@ void app_main(void)
             }
         }
         if (ui.prefs_revision != persisted && (ui.power != UI_NO_POWER_CHANGE || now - ui.idle_since >= 750)) {
-            esp_err_t saved = save_prefs(&ui.prefs);
+            esp_err_t saved = save_prefs(&ui.prefs, ui.fixed_album_id);
             if (saved != ESP_OK) ESP_LOGW(TAG, "Could not save settings: %s", esp_err_to_name(saved));
             persisted = ui.prefs_revision;
         }
@@ -206,6 +224,23 @@ void app_main(void)
             update_net_at = now + 250;
         }
         const time_t clock = time(NULL);
+        if (ui.reminder_toggle) {
+            ui.reminder_toggle = false;
+            const unsigned slot = ui.reminder_slot;
+            esp_err_t saved;
+            if (ui.reminder_source == UI_ALARMS) {
+                Alarm alarm = ui.alarms.slots[slot];
+                alarm.enabled ^= 1;
+                saved = alarm_store_save(alarm_revision, slot, &alarm);
+            } else {
+                Prompt prompt = ui.prompts.slots[slot];
+                prompt.enabled ^= 1;
+                saved = prompt_store_save(prompt_revision, slot, &prompt);
+            }
+            ui.reminder_save_failed = saved != ESP_OK;
+            if (saved != ESP_OK) ESP_LOGW(TAG, "Could not update reminder: %s", esp_err_to_name(saved));
+            ++ui.draw_revision;
+        }
         const unsigned new_alarm_revision = alarm_store_read(&alarms, alarm_revision);
         const unsigned new_prompt_revision = prompt_store_read(&prompts, prompt_revision);
         const bool alarm_enabled = ui.prefs.alarms, prompt_enabled = ui.prefs.prompts;
@@ -231,10 +266,10 @@ void app_main(void)
         const int alarm_slot = alarm_enabled && boundary ? alarm_at(&alarms, boundary) : -1;
         const bool snooze_due = ui.snooze_until && now >= ui.snooze_until;
         if (alarm_slot >= 0 && ui.screen != UI_OFF && ui.screen != UI_SPLASH) {
-            ui_alarm_ring(&ui, &alarms.slots[alarm_slot]);
+            ui_alarm_ring(&ui, &alarms.slots[alarm_slot], alarm_slot);
             ESP_LOGI(TAG, "Alarm started: slot=%d", alarm_slot);
         } else if (snooze_due && !ui.alarm_until && alarm_enabled) {
-            ui_alarm_ring(&ui, &ui.snoozed_alarm);
+            ui_alarm_ring(&ui, &ui.snoozed_alarm, ui.snoozed_slot);
             ESP_LOGI(TAG, "Snoozed alarm started");
         }
         if (snooze_due) ui.snooze_until = 0;
@@ -246,9 +281,23 @@ void app_main(void)
         ui_reminder_next(&ui, snooze_at && (!next_alarm.at || snooze_at < next_alarm.at)
                              ? (AlarmOccurrence){.at = snooze_at} : next_alarm, next_prompt);
         const bool ringing = ui.alarm_until != 0;
-        atomic_store(&volume_hold_allowed, ui_quick_volume_available(&ui));
+        atomic_store(&top_hold_allowed, ui_top_hold_available(&ui));
         const bool play = ui.radio != RADIO_STOPPED && ui.radio != RADIO_OFFLINE;
-        chime_update(clock, ringing ? UI_CHIME_OFF : ui.prefs.chime, ui_volume(&ui), play || ui.voice_active || ringing,
+        const bool local_page = ui_music_page(&ui);
+        const bool local_play = local_page && ui_music_playing(&ui);
+        music_request(local_page ? ui.music_session : 0, ui.music_epoch,
+                      local_play ? (int)ui.music_track : -1, ui_volume(&ui));
+        if (local_page) {
+            if (!ui.music_catalog) catalog_revision = 0;
+            const unsigned ready = music_catalog(ui.music_session, catalog_revision, &tracks);
+            if (ready != catalog_revision) {
+                catalog_revision = ready;
+                ui_music_catalog(&ui, &tracks);
+            }
+            if (local_play) ui_music_feedback(&ui, music_feedback(ui.music_session, ui.music_epoch));
+        }
+        chime_update(clock, ringing ? UI_CHIME_OFF : ui.prefs.chime, ui_volume(&ui),
+                     play || local_play || ui.voice_active || ringing,
                      ui.screen == UI_CHIME, ui.chime_preview);
         if (boundary && prompt_enabled && ui.prefs.volume && ui.screen != UI_SPLASH && ui.screen != UI_OFF) {
             chime_prompt_queue(boundary, &prompts, prompt_due(&prompts, boundary), prompt_generation);
@@ -261,6 +310,21 @@ void app_main(void)
         if (voice_open != voice_should_open) {
             voice_page(voice_should_open);
             voice_open = voice_should_open;
+        }
+        const bool photo_view = ui.screen == UI_GALLERY || ui.screen == UI_STANDBY_PHOTO;
+        if ((photo_view || ui.screen == UI_ALBUM_SETTINGS) && ui.screen != previous_screen) album_rescan();
+        const unsigned photo_catalog = album_catalog(album_revision, &photos);
+        if (photo_catalog != album_revision) {
+            album_revision = photo_catalog;
+            ui_album_update(&ui, &photos);
+        }
+        const uint32_t photo_id = photo_view && album_pixels ? ui_photo_id(&ui) : 0;
+        album_request(photo_id);
+        const unsigned photo_frame = album_frame(photo_id, display.album_frame, album_pixels);
+        if (photo_frame != display.album_frame) {
+            display.album_frame = photo_frame;
+            display.album_pixels = photo_frame ? album_pixels : NULL;
+            ++ui.draw_revision;
         }
         alarm_sound_update(ringing, ui.prefs.volume);
         if (ui.voice_action != UI_VOICE_NONE) {

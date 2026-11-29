@@ -17,7 +17,7 @@ def exchange(port, command, timeout=3.0):
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
             if line.startswith((b"JC02 OK ", b"JC02 ERR ")):
-                return line.decode("ascii").strip()
+                return line.decode("utf-8").strip()
         if len(pending) >= 4096:
             pending = b""
     raise TimeoutError("No JC02 reply. Check the port and whether the USB debug build is running.")
@@ -30,6 +30,7 @@ def main():
     commands.add_parser("ping")
     commands.add_parser("status")
     commands.add_parser("web")
+    commands.add_parser("music")
     key = commands.add_parser("key")
     key.add_argument("name", choices=("confirm", "previous", "next", "confirm_hold"))
     args = parser.parse_args()

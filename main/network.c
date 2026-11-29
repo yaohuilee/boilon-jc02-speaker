@@ -1,4 +1,5 @@
 #include "network.h"
+#include "album_web.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -331,7 +332,7 @@ static esp_err_t show_rules(httpd_req_t *request)
         "font:1rem/1.5 system-ui}form{border:1px solid #adadad;border-radius:.6rem;padding:1rem;margin:1rem 0}"
         "fieldset{margin:.8rem 0}textarea{display:block;width:min(30rem,70vw)}"
         "button,input,textarea{font:inherit}button{padding:.2rem .8rem}label{display:inline-block}</style>"
-        "<h1>JC-02 定时提醒</h1><nav><a href='#alarms'>闹钟</a> · <a href='#prompts'>语音提示</a></nav>"
+        "<h1>JC-02 定时提醒</h1><nav><a href='#alarms'>闹钟</a> · <a href='#prompts'>语音提示</a> · <a href='/album'>相册</a></nav>"
         "<p>均按北京时间。请在音箱的「系统设置」打开对应总开关。</p>"
         "<h2 id=alarms>闹钟</h2><p>最多 8 组。名称最多 32 个 UTF-8 字节（约 10 个汉字）。"
         "填日期时只在当天响铃；日期留空时，请勾选至少一个星期。</p>") != ESP_OK) return ESP_FAIL;
@@ -589,6 +590,11 @@ void network_stop(void)
     stop_access_point();
 }
 
+static bool album_authorized(httpd_req_t *request)
+{
+    return service == UI_WEB && is_local_endpoint(request) && web_signed_in(request);
+}
+
 static bool start_server(UiScreen screen, int port, uint32_t address)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -597,14 +603,18 @@ static bool start_server(UiScreen screen, int port, uint32_t address)
     config.send_wait_timeout = 2;
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;
-    if (screen == UI_WEB) config.stack_size = 6144;
+    if (screen == UI_WEB) {
+        config.stack_size = 8192;
+        config.max_uri_handlers = 9;
+    }
     service = screen;
     atomic_store(&local_address, address);
     const httpd_uri_t get = {.uri = "/", .method = HTTP_GET, .handler = get_page};
     const httpd_uri_t post = {.uri = "/", .method = HTTP_POST, .handler = post_page};
     if (httpd_start(&server, &config) != ESP_OK ||
         httpd_register_uri_handler(server, &get) != ESP_OK ||
-        httpd_register_uri_handler(server, &post) != ESP_OK) {
+        httpd_register_uri_handler(server, &post) != ESP_OK ||
+        (screen == UI_WEB && album_web_register(server, album_authorized) != ESP_OK)) {
         stop_server();
         return false;
     }

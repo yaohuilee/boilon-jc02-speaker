@@ -143,6 +143,55 @@ static void radio(void)
     open("返回", UI_HOME);
 }
 
+static void local_music(void)
+{
+    open("本地音乐", UI_LOCAL);
+    assert(ui_music_page(&ui) && ui.music_session && ui_count(&ui) == 1);
+    snapshot("music-scanning");
+    MusicCatalog catalog = {.state = MUSIC_CARD_ERROR};
+    ui_music_catalog(&ui, &catalog);
+    label("重新扫描");
+    const uint32_t first_session = ui.music_session;
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_LOCAL && ui.music_session != first_session && !ui.music_catalog);
+    catalog = (MusicCatalog){.state = MUSIC_READY, .count = 2, .titles = {"第一首", "A longer song title"}};
+    ui_music_catalog(&ui, &catalog);
+    label("第一首");
+    key(UI_CONFIRM);
+    assert(ui_music_playing(&ui) && ui.music_track == 0);
+    ui_music_feedback(&ui, MUSIC_PLAYING);
+    const uint32_t epoch = ui.music_epoch;
+    key(UI_NEXT);
+    assert(ui.carousel_step == 1 && ui.music_epoch == epoch && ui.music_track == 0);
+    snapshot("music-carousel");
+    const unsigned volume = ui_volume(&ui);
+    key(UI_CONFIRM_HOLD);
+    key(UI_PREVIOUS);
+    assert(ui.volume_overlay && ui_volume(&ui) + 10 == volume && ui.music_epoch == epoch);
+    key(UI_NEXT);
+    key(UI_CONFIRM);
+    assert(!ui.volume_overlay && ui_volume(&ui) == volume && ui.music_epoch == epoch);
+    key(UI_CONFIRM);
+    assert(ui.music_track == 1 && ui.music_epoch != epoch && ui.music == MUSIC_STARTING);
+    ui_music_feedback(&ui, MUSIC_PLAYING);
+    wait_ms(30000);
+    assert(ui_music_page(&ui) && ui.screen == UI_STANDBY_CLOCK && ui_music_playing(&ui));
+    key(UI_CONFIRM_HOLD);
+    assert(ui.screen == UI_LOCAL && ui.volume_overlay);
+    key(UI_CONFIRM);
+    key(UI_CONFIRM);
+    assert(!ui_music_playing(&ui));
+    key(UI_CONFIRM);
+    ui_music_feedback(&ui, MUSIC_STOPPED);
+    assert(!ui_music_playing(&ui));
+    key(UI_CONFIRM);
+    ui_alarm_ring(&ui, &(Alarm){7, 30, ALARM_DAILY, 1, "闹钟", 0}, 0);
+    assert(ui.alarm_until && !ui_music_playing(&ui));
+    key(UI_CONFIRM);
+    open("返回", UI_HOME);
+    assert(!ui_music_page(&ui));
+}
+
 static void display_settings(void)
 {
     open("屏幕亮度", UI_BRIGHTNESS);
@@ -216,6 +265,84 @@ static void album_and_clock(void)
     assert(ui.screen == UI_SETTINGS);
 }
 
+static void uploaded_album(void)
+{
+    const AlbumCatalog photos = {.count = 2, .entries = {{123, "照片.png"}, {456, "动图.gif"}}};
+    ui_album_update(&ui, &photos);
+    assert(ui_photo_count(&ui) == UI_PHOTO_COUNT + 2);
+    open("相册设置", UI_ALBUM_SETTINGS);
+    open("固定图片", UI_GALLERY);
+    key(UI_NEXT);
+    assert(ui_photo_id(&ui) == 123);
+    key(UI_CONFIRM);
+    assert(ui.fixed_album_id == 123 && ui.prefs.fixed_photo == UI_PHOTO_COUNT - 1);
+    open("返回", UI_SETTINGS);
+
+    open("待机设置", UI_STANDBY_SETTINGS);
+    key(UI_CONFIRM);
+    open("返回", UI_SETTINGS);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_PHOTO && ui_photo_id(&ui) == 123);
+    wait_ms(8000);
+    assert(ui_photo_id(&ui) == 123);
+    const AlbumCatalog reordered = {.count = 2, .entries = {{456, "动图.gif"}, {123, "照片.png"}}};
+    ui_album_update(&ui, &reordered);
+    assert(ui_photo_id(&ui) == 123 && ui.photo == UI_PHOTO_COUNT + 1);
+    const AlbumCatalog deleted = {.count = 1, .entries = {{456, "动图.gif"}}};
+    ui_album_update(&ui, &deleted);
+    assert(!ui_photo_id(&ui) && ui.photo == UI_PHOTO_COUNT - 1);
+
+    key(UI_CONFIRM);
+    open("相册设置", UI_ALBUM_SETTINGS);
+    open("固定图片", UI_GALLERY);
+    key(UI_CONFIRM);
+    assert(!ui.fixed_album_id);
+    find("播放方式");
+    key(UI_CONFIRM);
+    open("返回", UI_SETTINGS);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_PHOTO && !ui_photo_id(&ui));
+    wait_ms(8000);
+    assert(ui_photo_id(&ui) == 456);
+    wait_ms(8000);
+    assert(ui.photo == 0);
+    key(UI_CONFIRM);
+
+    open("待机设置", UI_STANDBY_SETTINGS);
+    key(UI_CONFIRM);
+    open("返回", UI_SETTINGS);
+    ui_album_update(&ui, &(AlbumCatalog){0});
+}
+
+static void gallery_shortcut(void)
+{
+    const Ui saved = ui;
+    const AlbumCatalog photos = {.count = 1, .entries = {{123, "照片.png"}}};
+    ui_album_update(&ui, &photos);
+    open("返回", UI_HOME);
+    open("相册", UI_GALLERY);
+    assert(ui_top_hold_available(&ui));
+    key(UI_PREVIOUS);
+    assert(ui_photo_id(&ui) == 123);
+    const unsigned revision = ui.prefs_revision;
+    key(UI_CONFIRM_HOLD);
+    assert(ui.gallery_confirm && !ui_top_hold_available(&ui));
+    snapshot("gallery-standby-confirm");
+    key(UI_NEXT);
+    key(UI_CONFIRM);
+    assert(!ui.gallery_confirm && ui.prefs_revision == revision && ui_photo_id(&ui) == 123);
+    key(UI_CONFIRM_HOLD);
+    key(UI_CONFIRM);
+    assert(!ui.gallery_confirm && ui.gallery_saved_until && ui.photo == UI_PHOTO_COUNT &&
+           ui.fixed_album_id == 123 && ui.prefs.standby_photo && !ui.prefs.album_rotate &&
+           ui.prefs_revision == revision + 1);
+    key(UI_CONFIRM);
+    assert(ui.screen == UI_HOME);
+    wait_ms(30000);
+    assert(ui.screen == UI_STANDBY_PHOTO && ui_photo_id(&ui) == 123);
+    ui = saved;
+}
+
 static void reminders_and_access(void)
 {
     open("闹钟", UI_ALARMS);
@@ -233,6 +360,18 @@ static void reminders_and_access(void)
     open("起床闹钟", UI_REMINDER);
     assert(!strcmp(ui_reminder_text(&ui), "起床闹钟"));
     snapshot("alarm-details");
+    assert(ui.focus == 1 && ui_reminder_enabled(&ui));
+    key(UI_PREVIOUS);
+    key(UI_CONFIRM);
+    assert(ui.reminder_toggle && ui.reminder_slot == 2 && ui.prefs.alarms);
+    ui.reminder_toggle = false;
+    AlarmList updated_alarms = alarms;
+    updated_alarms.slots[2].enabled = 0;
+    ui.snoozed_slot = 2;
+    ui.snooze_until = now + 300000;
+    ui_alarm_update(&ui, &updated_alarms);
+    assert(!ui_reminder_enabled(&ui) && !ui.snooze_until && ui.prefs.alarms);
+    key(UI_NEXT);
     key(UI_CONFIRM);
     label("起床闹钟");
     find("返回");
@@ -249,6 +388,15 @@ static void reminders_and_access(void)
     open("喝杯水，休息一会儿。", UI_REMINDER);
     assert(ui.prefs.prompts && !strcmp(ui_reminder_text(&ui), "喝杯水，休息一会儿。"));
     snapshot("prompt-details");
+    key(UI_NEXT);
+    key(UI_CONFIRM);
+    assert(ui.reminder_toggle && ui.reminder_slot == 3 && ui.prefs.prompts);
+    ui.reminder_toggle = false;
+    PromptList updated_prompts = prompts;
+    updated_prompts.slots[3].enabled = 0;
+    ui_prompt_update(&ui, &updated_prompts);
+    assert(!ui_reminder_enabled(&ui) && ui.prefs.prompts);
+    key(UI_NEXT);
     key(UI_CONFIRM);
     label("喝杯水，休息一会儿。");
     open("返回", UI_SETTINGS);
@@ -301,14 +449,14 @@ static void alarm_ring(void)
     ui.return_screen = UI_RADIO;
     ui.radio = RADIO_ONLINE;
     const unsigned epoch = ui.radio_epoch;
-    ui_alarm_ring(&ui, &alarm);
+    ui_alarm_ring(&ui, &alarm, 2);
     assert(ui.alarm_until && ui.radio == RADIO_STOPPED && ui.radio_epoch != epoch &&
            ui_backlight(&ui) == ui.prefs.brightness && !ui_quick_volume_available(&ui));
     snapshot("alarm-ringing");
     key(UI_NEXT);
     assert(!ui.alarm_until && ui.snooze_until == now + 300000 && ui.screen == UI_STANDBY_CLOCK);
     assert(!strcmp(ui.snoozed_alarm.name, alarm.name));
-    ui_alarm_ring(&ui, &ui.snoozed_alarm);
+    ui_alarm_ring(&ui, &ui.snoozed_alarm, ui.snoozed_slot);
     key(UI_CONFIRM);
     assert(!ui.alarm_until && ui.screen == UI_STANDBY_CLOCK && ui_backlight(&ui) == ui.prefs.brightness * 3u / 4u);
 
@@ -316,7 +464,7 @@ static void alarm_ring(void)
     ui.voice_active = true;
     ui.dialogue = AI_REPLY;
     ui.volume_overlay = true;
-    ui_alarm_ring(&ui, &alarm);
+    ui_alarm_ring(&ui, &alarm, 2);
     assert(!ui.voice_active && ui.dialogue == AI_IDLE && !ui.volume_overlay && !ui_eyes_animated(&ui));
     wait_ms(60000);
     assert(!ui.alarm_until && ui.screen == UI_AI);
@@ -446,9 +594,12 @@ int main(int argc, char **argv)
     assert(ui.screen == UI_HOME);
     snapshot("home");
     radio();
+    local_music();
     open("系统设置", UI_SETTINGS);
     display_settings();
     album_and_clock();
+    uploaded_album();
+    gallery_shortcut();
     alarm_ring();
     reminders_and_access();
     dialogue_and_power();

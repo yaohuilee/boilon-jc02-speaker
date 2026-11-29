@@ -12,6 +12,51 @@ const char *const ui_stations[] = {
 };
 const char *const ui_photos[] = {"高山湖泊", "金盏花", "轨道动图"};
 const unsigned ui_album_intervals[] = {3, 5, 8, 10, 15, 30, 60};
+
+unsigned ui_photo_count(const Ui *ui)
+{
+    return UI_PHOTO_COUNT + ui->album.count;
+}
+
+uint32_t ui_photo_id(const Ui *ui)
+{
+    return ui->photo >= UI_PHOTO_COUNT && ui->photo < ui_photo_count(ui)
+        ? ui->album.entries[ui->photo - UI_PHOTO_COUNT].id : 0;
+}
+
+static unsigned photo_by_id(const Ui *ui, uint32_t id)
+{
+    if (id) {
+        for (unsigned i = 0; i < ui->album.count; ++i) {
+            if (ui->album.entries[i].id == id) return UI_PHOTO_COUNT + i;
+        }
+    }
+    return ui->prefs.fixed_photo;
+}
+
+static unsigned fixed_photo(const Ui *ui)
+{
+    return photo_by_id(ui, ui->fixed_album_id);
+}
+
+static const char *fixed_photo_name(const Ui *ui)
+{
+    const unsigned index = fixed_photo(ui);
+    return index < UI_PHOTO_COUNT ? ui_photos[index] : ui->album.entries[index - UI_PHOTO_COUNT].name;
+}
+
+void ui_album_update(Ui *ui, const AlbumCatalog *catalog)
+{
+    const uint32_t selected = ui_photo_id(ui);
+    ui->album = *catalog;
+    if (ui->screen == UI_STANDBY_PHOTO && !ui->prefs.album_rotate) {
+        ui->photo = fixed_photo(ui);
+    } else if (selected) {
+        ui->photo = photo_by_id(ui, selected);
+        if (!ui_photo_id(ui)) ui->gallery_confirm = false;
+    }
+    ++ui->draw_revision;
+}
 static const unsigned standby_seconds[] = {15, 30, 60, 120, 300, 0};
 static const char *const layout_labels[] = {"四宫格", "九宫格", "跑马灯"};
 static const char *const chime_labels[] = {"关闭", "语音报时", "江汉关钟声"};
@@ -77,6 +122,10 @@ static void set_dialogue(Ui *ui, UiDialogue state)
 static void show(Ui *ui, UiScreen screen, unsigned focus)
 {
     if (screen == UI_AI && ui->screen != UI_AI && ui->dialogue == AI_IDLE) schedule_idle_eyes(ui);
+    if (ui->screen == UI_GALLERY && screen != UI_GALLERY) {
+        ui->gallery_confirm = false;
+        ui->gallery_saved_until = 0;
+    }
     ui->screen = screen;
     ui->focus = focus;
     ui->idle_since = ui->now;
@@ -99,7 +148,7 @@ const char *ui_title(UiScreen screen)
 
 bool ui_is_menu(UiScreen screen)
 {
-    return screen == UI_HOME || screen == UI_SETTINGS || screen == UI_RADIO;
+    return screen == UI_HOME || screen == UI_SETTINGS || screen == UI_RADIO || screen == UI_LOCAL;
 }
 
 unsigned ui_count(const Ui *ui)
@@ -108,6 +157,7 @@ unsigned ui_count(const Ui *ui)
     case UI_HOME: return ARRAY_COUNT(home);
     case UI_SETTINGS: return ARRAY_COUNT(settings);
     case UI_RADIO: return UI_STATION_COUNT + 1;
+    case UI_LOCAL: return ui->music_catalog ? ui->music_catalog->count + 2 : 1;
     case UI_STANDBY_SETTINGS: case UI_CHIME: return 3;
     case UI_ALARMS: {
         unsigned count = 2;
@@ -120,7 +170,8 @@ unsigned ui_count(const Ui *ui)
         return count;
     }
     case UI_CLOCK_SETTINGS: case UI_ALBUM_SETTINGS: case UI_LAYOUT: return 4;
-    case UI_RESTART: case UI_SHUTDOWN: return 2;
+    case UI_RESTART: case UI_SHUTDOWN: case UI_REMINDER: return 2;
+    case UI_GALLERY: return ui->gallery_confirm ? 2 : 1;
     default: return 1;
     }
 }
@@ -146,6 +197,14 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
     case UI_RADIO:
         if (index < UI_STATION_COUNT) return (UiChoice){ui_stations[index], NULL, ICON_RADIO, UI_RADIO};
         return back;
+    case UI_LOCAL:
+        if (ui->music_catalog) {
+            if (index < ui->music_catalog->count) {
+                return (UiChoice){ui->music_catalog->titles[index], NULL, ICON_MUSIC, UI_LOCAL};
+            }
+            if (index == ui->music_catalog->count) return (UiChoice){.label = "重新扫描", .target = UI_LOCAL};
+        }
+        return back;
     case UI_STANDBY_SETTINGS:
         if (index == 0) return (UiChoice){.label = "待机内容", .value = p->standby_photo ? "相册" : "时钟"};
         if (index == 1) {
@@ -162,7 +221,7 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
         if (index == 0) return (UiChoice){.label = "播放方式", .value = p->album_rotate ? "轮播" : "固定显示"};
         if (index == 1) return p->album_rotate
             ? (UiChoice){.label = "播放间隔", .value = with_unit(buffer, capacity, ui_album_intervals[p->album_interval], "秒")}
-            : (UiChoice){.label = "固定图片", .value = ui_photos[p->fixed_photo]};
+            : (UiChoice){.label = "固定图片", .value = fixed_photo_name(ui)};
         if (index == 2) return (UiChoice){.label = "相册亮度", .value = with_unit(buffer, capacity, p->album_brightness, "%")};
         break;
     case UI_CHIME:
@@ -194,6 +253,11 @@ UiChoice ui_choice(const Ui *ui, unsigned index, char *buffer, size_t capacity)
     case UI_LAYOUT:
         if (index < ARRAY_COUNT(layout_labels)) return (UiChoice){.label = layout_labels[index], .value = p->layout == index ? "当前" : NULL};
         break;
+    case UI_REMINDER:
+        return (UiChoice){.label = index ? "返回" : (ui_reminder_enabled(ui) ? "关闭" : "开启")};
+    case UI_GALLERY:
+        if (ui->gallery_confirm) return (UiChoice){.label = index ? "取消" : "确认"};
+        break;
     case UI_RESTART: case UI_SHUTDOWN:
         return (UiChoice){.label = index ? "确认" : "取消"};
     default: break;
@@ -205,6 +269,12 @@ const char *ui_reminder_text(const Ui *ui)
 {
     return ui->reminder_source == UI_ALARMS ? ui->alarms.slots[ui->reminder_slot].name
                                             : ui->prompts.slots[ui->reminder_slot].text;
+}
+
+bool ui_reminder_enabled(const Ui *ui)
+{
+    return ui->reminder_source == UI_ALARMS ? ui->alarms.slots[ui->reminder_slot].enabled
+                                            : ui->prompts.slots[ui->reminder_slot].enabled;
 }
 
 int ui_reminder_slot(const Ui *ui, UiScreen screen, unsigned index)
@@ -221,6 +291,7 @@ int ui_reminder_slot(const Ui *ui, UiScreen screen, unsigned index)
 void ui_alarm_update(Ui *ui, const AlarmList *list)
 {
     ui->alarms = *list;
+    if (ui->snooze_until && !list->slots[ui->snoozed_slot].enabled) ui->snooze_until = 0;
     if (ui->screen == UI_ALARMS && ui->focus >= ui_count(ui)) ui->focus = ui_count(ui) - 1;
     if (ui->screen == UI_REMINDER && ui->reminder_source == UI_ALARMS && !alarm_exists(&list->slots[ui->reminder_slot])) {
         show(ui, UI_ALARMS, 0);
@@ -247,11 +318,15 @@ void ui_reminder_next(Ui *ui, AlarmOccurrence alarm, AlarmOccurrence prompt)
     ++ui->draw_revision;
 }
 
-void ui_alarm_ring(Ui *ui, const Alarm *alarm)
+void ui_alarm_ring(Ui *ui, const Alarm *alarm, unsigned slot)
 {
     if (ui->radio != RADIO_STOPPED) {
         ui->radio = RADIO_STOPPED;
         ++ui->radio_epoch;
+    }
+    if (ui_music_playing(ui)) {
+        ui->music = MUSIC_STOPPED;
+        ++ui->music_epoch;
     }
     ui->voice_active = false;
     ui->voice_action = UI_VOICE_NONE;
@@ -261,6 +336,7 @@ void ui_alarm_ring(Ui *ui, const Alarm *alarm)
     ui->volume_overlay = false;
     ui->chime_preview = false;
     ui->ringing_alarm = *alarm;
+    ui->ringing_slot = slot;
     ui->alarm_until = ui->now + 60000;
     ++ui->draw_revision;
 }
@@ -289,9 +365,16 @@ unsigned ui_volume(const Ui *ui)
 
 bool ui_quick_volume_available(const Ui *ui)
 {
-    return !ui->alarm_until && (ui->screen == UI_RADIO || ui->screen == UI_AI ||
+    return !ui->alarm_until && (ui->screen == UI_RADIO || ui->screen == UI_AI || ui->screen == UI_LOCAL ||
            ((ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) &&
-            ui->return_screen == UI_RADIO && ui->radio != RADIO_STOPPED));
+            ((ui->return_screen == UI_RADIO && ui->radio != RADIO_STOPPED) ||
+             (ui->return_screen == UI_LOCAL && ui_music_playing(ui)))));
+}
+
+bool ui_top_hold_available(const Ui *ui)
+{
+    return ui_quick_volume_available(ui) ||
+           (!ui->alarm_until && ui->screen == UI_GALLERY && !ui->picking_photo && !ui->gallery_confirm);
 }
 
 bool ui_eyes_animated(const Ui *ui)
@@ -341,7 +424,7 @@ static void enter_display(Ui *ui, UiScreen screen)
     ui->return_focus = ui->focus;
     show(ui, screen, 0);
     if (screen == UI_STANDBY_PHOTO) {
-        ui->photo = ui->prefs.fixed_photo;
+        ui->photo = fixed_photo(ui);
         ui->photo_deadline = ui->now + ui_album_intervals[ui->prefs.album_interval] * 1000;
     }
 }
@@ -350,6 +433,45 @@ static void start_radio(Ui *ui)
 {
     ui->radio = ui->signal ? RADIO_CONNECTING : RADIO_OFFLINE;
     ++ui->radio_epoch;
+    ++ui->draw_revision;
+}
+
+bool ui_music_page(const Ui *ui)
+{
+    return ui->screen == UI_LOCAL ||
+           ((ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) && ui->return_screen == UI_LOCAL);
+}
+
+bool ui_music_playing(const Ui *ui)
+{
+    return ui->music == MUSIC_STARTING || ui->music == MUSIC_PLAYING;
+}
+
+static void scan_music(Ui *ui)
+{
+    if (++ui->music_session == 0) ++ui->music_session;
+    ++ui->music_epoch;
+    ui->music_catalog = NULL;
+    ui->music = MUSIC_STOPPED;
+    show(ui, UI_LOCAL, 0);
+}
+
+void ui_music_catalog(Ui *ui, const MusicCatalog *catalog)
+{
+    const bool first = ui->music_catalog == NULL;
+    ui->music_catalog = catalog;
+    const unsigned last = catalog->count + 1;
+    if (ui->screen == UI_LOCAL) {
+        if (first || ui->focus > last) ui->focus = 0;
+        ui->carousel_step = 0;
+    } else if (ui_music_page(ui) && (first || ui->return_focus > last)) ui->return_focus = 0;
+    ++ui->draw_revision;
+}
+
+void ui_music_feedback(Ui *ui, MusicPlayback state)
+{
+    if (!ui_music_playing(ui) || state == ui->music) return;
+    ui->music = state;
     ++ui->draw_revision;
 }
 
@@ -415,9 +537,29 @@ static void activate_menu(Ui *ui)
         return;
     }
 
+    if (ui->screen == UI_LOCAL) {
+        if (ui->focus == ui_count(ui) - 1) {
+            ui->music = MUSIC_STOPPED;
+            ++ui->music_epoch;
+            show(ui, UI_HOME, 1);
+        } else if (ui->focus == ui->music_catalog->count) {
+            scan_music(ui);
+        } else {
+            const bool stop = ui_music_playing(ui) && ui->music_track == ui->focus;
+            ui->music = stop ? MUSIC_STOPPED : MUSIC_STARTING;
+            ui->music_track = ui->focus;
+            ++ui->music_epoch;
+            ++ui->draw_revision;
+        }
+        return;
+    }
     UiScreen target = ui->screen == UI_HOME ? home[ui->focus].target : settings[ui->focus].target;
     if (target == UI_CLOCK) {
         enter_display(ui, target);
+        return;
+    }
+    if (target == UI_LOCAL) {
+        scan_music(ui);
         return;
     }
     if (target == UI_GALLERY) {
@@ -465,7 +607,7 @@ static void change_settings(Ui *ui)
         else if (p->album_rotate) p->album_interval = (p->album_interval + 1) % ARRAY_COUNT(ui_album_intervals);
         else {
             ui->picking_photo = true;
-            ui->photo = p->fixed_photo;
+            ui->photo = fixed_photo(ui);
             show(ui, UI_GALLERY, 0);
             return;
         }
@@ -481,7 +623,8 @@ static void change_settings(Ui *ui)
         if (ui->focus) {
             ui->reminder_source = ui->screen;
             ui->reminder_slot = (unsigned)ui_reminder_slot(ui, ui->screen, ui->focus);
-            show(ui, UI_REMINDER, ui->focus);
+            ui->reminder_save_failed = false;
+            show(ui, UI_REMINDER, 1);
             return;
         }
         if (ui->screen == UI_ALARMS) {
@@ -499,6 +642,13 @@ static void change_settings(Ui *ui)
     ++ui->draw_revision;
 }
 
+static void save_fixed_photo(Ui *ui)
+{
+    ui->fixed_album_id = ui_photo_id(ui);
+    if (!ui->fixed_album_id) ui->prefs.fixed_photo = (uint8_t)ui->photo;
+    ++ui->prefs_revision;
+}
+
 void ui_key(Ui *ui, UiKey key, uint64_t now)
 {
     const bool was_ringing = ui->alarm_until != 0;
@@ -507,6 +657,7 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     if (was_ringing) {
         if (ui->alarm_until && key == UI_NEXT) {
             ui->snoozed_alarm = ui->ringing_alarm;
+            ui->snoozed_slot = ui->ringing_slot;
             ui->snooze_until = now + 5 * 60 * 1000;
             stop_alarm(ui);
         } else if (ui->alarm_until && (key == UI_CONFIRM || key == UI_CONFIRM_HOLD)) stop_alarm(ui);
@@ -514,9 +665,14 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     }
     if (ui->power != UI_NO_POWER_CHANGE || ui->screen == UI_SPLASH) return;
     if (key == UI_CONFIRM_HOLD) {
-        if (ui_quick_volume_available(ui)) {
+        if (ui->screen == UI_GALLERY && ui_top_hold_available(ui)) {
+            ui->gallery_saved_until = 0;
+            ui->gallery_confirm = true;
+            ui->focus = 0;
+            ++ui->draw_revision;
+        } else if (ui_quick_volume_available(ui)) {
             if (ui->screen == UI_STANDBY_CLOCK || ui->screen == UI_STANDBY_PHOTO) {
-                show(ui, UI_RADIO, ui->return_focus);
+                show(ui, ui->return_screen, ui->return_focus);
             }
             if (!ui->volume_overlay) {
                 ui->level = ui->prefs.volume;
@@ -527,7 +683,7 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
         return;
     }
     const int direction = key == UI_PREVIOUS ? -1 : 1;
-    if (ui->volume_overlay && (ui->screen == UI_RADIO || ui->screen == UI_AI)) {
+    if (ui->volume_overlay && (ui->screen == UI_RADIO || ui->screen == UI_AI || ui->screen == UI_LOCAL)) {
         if (key == UI_CONFIRM) {
             if (ui->prefs.volume != ui->level) {
                 ui->prefs.volume = ui->level;
@@ -556,13 +712,27 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
         }
         return;
     case UI_GALLERY:
-        if (key != UI_CONFIRM) {
-            ui->photo = wrapped(ui->photo, UI_PHOTO_COUNT, direction);
+        if (ui->gallery_confirm) {
+            if (key == UI_CONFIRM) {
+                if (!ui->focus) {
+                    save_fixed_photo(ui);
+                    ui->prefs.standby_photo = 1;
+                    ui->prefs.album_rotate = 0;
+                    ui->gallery_saved_until = now + 1800;
+                }
+                ui->gallery_confirm = false;
+                ui->focus = 0;
+            } else {
+                ui->focus ^= 1;
+            }
+            ++ui->draw_revision;
+        } else if (key != UI_CONFIRM) {
+            ui->photo = wrapped(ui->photo, ui_photo_count(ui), direction);
+            ui->gallery_saved_until = 0;
             ++ui->draw_revision;
         } else if (ui->picking_photo) {
-            ui->prefs.fixed_photo = (uint8_t)ui->photo;
+            save_fixed_photo(ui);
             ui->picking_photo = false;
-            ++ui->prefs_revision;
             show(ui, UI_ALBUM_SETTINGS, 1);
         } else show(ui, UI_HOME, 5);
         return;
@@ -594,9 +764,6 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
             ++ui->draw_revision;
         }
         return;
-    case UI_LOCAL:
-        if (key == UI_CONFIRM) show(ui, UI_HOME, 1);
-        return;
     case UI_WIFI: case UI_WEB:
         if (key == UI_CONFIRM) {
             ui->web_code = 0;
@@ -605,7 +772,13 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
         }
         return;
     case UI_REMINDER:
-        if (key == UI_CONFIRM) {
+        if (key != UI_CONFIRM) {
+            ui->focus ^= 1;
+            ui->reminder_save_failed = false;
+            ++ui->draw_revision;
+        } else if (!ui->focus) {
+            ui->reminder_toggle = true;
+        } else {
             unsigned index = 1;
             const unsigned limit = ui->reminder_source == UI_ALARMS ? ALARM_LIMIT : PROMPT_LIMIT;
             for (; index <= limit; ++index) {
@@ -621,7 +794,8 @@ void ui_key(Ui *ui, UiKey key, uint64_t now)
     unsigned count = ui_count(ui);
     if (key != UI_CONFIRM) {
         ui->focus = wrapped(ui->focus, count, direction);
-        if (ui_is_menu(ui->screen) && (ui->screen == UI_RADIO || ui->prefs.layout == UI_CAROUSEL)) {
+        if (ui_is_menu(ui->screen) &&
+            (ui->screen == UI_RADIO || ui->screen == UI_LOCAL || ui->prefs.layout == UI_CAROUSEL) && count > 1) {
             ui->carousel_step = (int8_t)direction;
             ui->carousel_started = now;
         }
@@ -671,8 +845,12 @@ void ui_tick(Ui *ui, uint64_t now)
         ++ui->draw_revision;
     }
     if (ui->screen == UI_WEB && now >= ui->web_expires) web_code(ui);
+    if (ui->gallery_saved_until && now >= ui->gallery_saved_until) {
+        ui->gallery_saved_until = 0;
+        ++ui->draw_revision;
+    }
     if (ui->screen == UI_STANDBY_PHOTO && ui->prefs.album_rotate && now >= ui->photo_deadline) {
-        ui->photo = wrapped(ui->photo, UI_PHOTO_COUNT, 1);
+        ui->photo = wrapped(ui->photo, ui_photo_count(ui), 1);
         ui->photo_deadline = now + ui_album_intervals[ui->prefs.album_interval] * 1000;
         ++ui->draw_revision;
     }
